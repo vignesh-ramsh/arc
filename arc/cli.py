@@ -3111,7 +3111,15 @@ def plugin_disable(
                 )
                 for t in all_tables:
                     console.print(f"  {t} ({plan['row_counts'].get(t, 0)} row(s))")
-                if not yes and not typer.confirm("This cannot be undone. Proceed?", default=False):
+                console.print(
+                    "[bold red]These tables are dropped for good: nothing is copied to _trash, "
+                    "so the data CANNOT be recovered afterwards.[/bold red] Take a backup first "
+                    "(`arc backup`) if you may need any of it."
+                )
+                if not yes and not typer.confirm(
+                    "This cannot be undone. Have you taken a backup, and do you want to proceed?",
+                    default=False,
+                ):
                     console.print("[dim]Aborted — nothing dropped, plugin not disabled.[/dim]")
                     return False
                 await arc.pgdb.wipe_plugin_tables(name, force=force, dry_run=False)
