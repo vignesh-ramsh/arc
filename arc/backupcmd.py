@@ -136,8 +136,8 @@ def create_(
             except ValueError:
                 relative = None
             file_roots.append(backup.FileRoot("filer", files_dir, relative))
-        if mgr.get(FILER_STORAGE_KEY) == "s3":
-            console.print("[yellow]files are stored in S3 (filer_default_storage): they are not in this backup - use the bucket's own versioning / replication[/yellow]")
+        if mgr.get(FILER_STORAGE_KEY) not in (None, "", "local"):
+            console.print("[yellow]new files go to a remote storage (filer_default_storage): files kept in S3 or Crate are not in this backup - back those up on their own side (the bucket's versioning / replication, Crate's volume)[/yellow]")
 
     if out is None:
         out = root / "backups" / "full" / backup.archive_name(_project_name(root))
