@@ -44,7 +44,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cryptography.fernet import InvalidToken
+from cryptography.fernet import Fernet, InvalidToken
 
 from . import permissions
 from .secrets import SecretsError, _fernet_from_mkey
@@ -307,6 +307,47 @@ def all_secret_values(conn: sqlite3.Connection, mkey_path: Path) -> list[str]:
         except (InvalidToken, UnicodeDecodeError):
             continue
     return values
+
+
+def secrets_open_with(conn: sqlite3.Connection, fernet: Fernet) -> bool:
+    """True if EVERY stored secret decrypts with `fernet` (vacuously true for a store with none). Key
+    rotation asks this before it changes anything, and again to tell a rotation that was interrupted."""
+    for (ciphertext,) in conn.execute("SELECT ciphertext FROM secret"):
+        try:
+            fernet.decrypt(ciphertext)
+        except InvalidToken:
+            return False
+    return True
+
+
+def rekey_secrets(conn: sqlite3.Connection, old: Fernet, new: Fernet) -> int:
+    """Re-encrypt every stored secret from `old` to `new` in ONE transaction and return how many there were.
+
+    All or nothing: the write lock is taken first (so no other process can change a secret between reading it
+    and writing it back), every row is decrypted before the first one is rewritten, and a row `old` cannot
+    open aborts the whole thing with nothing changed. The audit columns (`updated_at`, `updated_by`) are left
+    alone: the value did not change, only how it is stored."""
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute("SELECT key, ciphertext FROM secret").fetchall()
+        reencrypted = []
+        for key, ciphertext in rows:
+            try:
+                plaintext = old.decrypt(ciphertext)
+            except InvalidToken as exc:
+                raise SecretsError(
+                    f"Could not decrypt secret '{key}' with the current master key - nothing was changed."
+                ) from exc
+            reencrypted.append((new.encrypt(plaintext), key))
+        conn.executemany("UPDATE secret SET ciphertext = ? WHERE key = ?", reencrypted)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    _bump_write_epoch()
+    return len(reencrypted)
 
 
 def reveal_secret(conn: sqlite3.Connection, mkey_path: Path, key: str) -> str | None:

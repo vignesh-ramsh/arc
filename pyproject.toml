@@ -25,6 +25,7 @@ dependencies = [
     "typer>=0.12",
     "tomlkit>=0.12",
     "cryptography>=42.0",
+    "zstandard>=0.22",
     "rich>=13.0",
     "msgspec>=0.18",
     "packaging>=23.0",

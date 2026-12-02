@@ -3,7 +3,10 @@ arc.cli
 --------------
 The `arc` command. Subcommands implemented here:
 
-    arc init [project_name] [--env dev|staging|prod]
+    arc init [project_name] [--env dev|staging|prod] [--master-key-file PATH|-]
+    arc backup [--db] [--files] [--settings] [--out DIR] [--no-encrypt] [--keep N]
+    arc restore [DB_FILE] [--files FILE] [--settings FILE] [--secrets] [--exclude KEY] [--force] [--check]
+    arc master-key rotate [--key-file PATH|-] [--old-key-file PATH] [--yes]
     arc build [-p/--plugin NAME] [--no-lock] [--fe-cmd "npm run build"] [--no-fe]
     arc settings get <key> [--reveal]
     arc settings list [--secrets]
@@ -28,7 +31,6 @@ import inspect
 import json
 import os
 import re
-import secrets as stdlib_secrets
 import shlex
 import shutil
 import signal
@@ -48,12 +50,14 @@ from rich.console import Console
 from rich.table import Table
 
 from . import deploy, permissions, registry, sizing, store, update as update_module
-from .backupcmd import app as _backup_app
+from .backupcmd import backup_command as _backup_command, restore_command as _restore_command
 from .deploy_settings import GATEWAY_WORKERS_KEY, LINEUP_QUEUES_KEY, LINEUP_WORKERS_KEY, RESTART_COMMAND_KEY
 from .doctor import doctor as _doctor_command
 from .errorscmd import errors_command as _errors_command
 from .healthcmd import health as _health_command
+from .masterkeycmd import app as _master_key_app, choose_master_key
 from .plugin_cli import mount_plugin_clis
+from .secrets import SecretsError
 from .settings import REDACTED, SettingsError, SettingsManager, cli_actor
 from .status import status as _status_command
 from .stubs import stubs as _stubs_command
@@ -69,7 +73,9 @@ disable_app = typer.Typer(help="Turn off something arc deploy turned on.", no_ar
 logs_app = typer.Typer(help="The log collector: the one writer of logs/*.jsonl.", no_args_is_help=True)
 app.add_typer(settings_app, name="settings")
 app.add_typer(logs_app, name="logs")
-app.add_typer(_backup_app, name="backup")
+app.command(name="backup")(_backup_command)
+app.command(name="restore")(_restore_command)
+app.add_typer(_master_key_app, name="master-key")
 app.add_typer(plugin_app, name="plugin")
 app.add_typer(deploy_app, name="deploy")
 app.add_typer(disable_app, name="disable")
@@ -164,6 +170,12 @@ def init(
         "Can also be set via the ARC_KERNEL_REPO env var.",
     ),
     kernel_branch: str = typer.Option("main", "--kernel-branch", help="Branch/tag to clone."),
+    master_key_file: Path = typer.Option(
+        None,
+        "--master-key-file",
+        help="Use the master key in this file (64 hex characters; '-' reads standard input) instead of "
+        "generating one. Without it, a terminal is asked for a key and pressing Enter generates one.",
+    ),
 ) -> None:
     """
     Scaffold a new ARC instance: arc/ (kernel, git-cloned), plugins/, .arc/,
@@ -181,9 +193,8 @@ def init(
     # logs hold client addresses and tracebacks; backups hold database dumps (every password hash).
     # Neither is for other users on the machine. An existing folder keeps its mode (`arc doctor --fix`).
     permissions.create_private_dir(root / "logs", permissions.SHARED_DIR_MODE)
-    for d in ["backups", "backups/db", "backups/files"]:
-        permissions.create_private_dir(root / d)
-    for keep in ["logs", "backups/db", "backups/files"]:
+    permissions.create_private_dir(root / "backups")
+    for keep in ["logs", "backups"]:
         (root / keep / ".gitkeep").touch(exist_ok=True)
 
     # --- kernel source: clone arc/ if it doesn't already exist -------------
@@ -205,9 +216,24 @@ def init(
     mkey_path = arc_dir / "arc.mkey"
     if mkey_path.exists():
         console.print(f"[yellow]{mkey_path} already exists — leaving untouched.[/yellow]")
+        if master_key_file is not None:
+            console.print(
+                "[yellow]--master-key-file ignored: an existing master key is never overwritten "
+                "(use `arc master-key rotate` to change it).[/yellow]"
+            )
     else:
-        permissions.write_private_file(mkey_path, stdlib_secrets.token_hex(32))
-        console.print(f"[green]Generated master key: {mkey_path}[/green]")
+        # A key you choose is what lets a new project open a backup made by an old one without swapping keys
+        # later. Never taken from the command line itself (shell history, `ps`): a file, the hidden prompt, or
+        # generated as before.
+        try:
+            master_key, generated = choose_master_key(master_key_file)
+        except SecretsError as exc:
+            err_console.print(str(exc))
+            raise typer.Exit(code=1) from exc
+        permissions.write_private_file(mkey_path, master_key)
+        console.print(
+            f"[green]{'Generated master key' if generated else 'Wrote the master key you provided'}: {mkey_path}[/green]"
+        )
 
     # --- arc.toml --------------------------------------------------------
     # [project]/[logging]/[secrets].provider only — structural/bootstrap
@@ -272,11 +298,8 @@ def init(
         ".arc/arc.secrets*",  # legacy pre-SQLite store + its migration backup, if present
         ".arc/runtime/",
         "logs/*.log",
-        "backups/db/*",
-        "backups/files/*",
-        "backups/full/*",  # `arc backup create`: business data, never for git
-        "!backups/db/.gitkeep",
-        "!backups/files/.gitkeep",
+        "backups/*",  # `arc backup`: business data, never for git
+        "!backups/.gitkeep",
         ".venv/",
         "__pycache__/",
         "/arc/",

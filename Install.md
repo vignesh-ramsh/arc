@@ -482,61 +482,67 @@ Keep `arc run` on `127.0.0.1` (the default) and let nginx be the only public lis
 
 ## Back it up, and prove you can restore it
 
-A database dump alone cannot bring an instance back. Without `.arc/arc.mkey` every secret in the settings store is lost for good, and without the uploaded files every upload is gone. `arc backup create` writes **one file** with all of it:
+A database dump alone cannot bring an instance back: without the master key every secret in the settings store is lost for good, and without the uploaded files every upload is gone. `arc backup` writes a **timestamped folder with three separate archives**, so each part can be kept, copied and restored on its own:
 
-| Inside the file | What it is |
-|---|---|
-| `database.dump` | the whole PostgreSQL database (`pg_dump`, custom format) |
-| `state/arc.store.db` | the settings store, as a consistent snapshot (taken with SQLite's own backup call, not a copy of a file that may be mid-write) |
-| `state/arc.toml`, `state/plugins.lock`, `config/` | project config and which plugin versions were running |
-| `files/` | the filer's local files (read after the database was dumped, so every row in the dump has its file) |
-| `key.enc` | the master key, encrypted with your passphrase (scrypt + AES-256-GCM) |
-| `manifest.json` | what is inside, and a SHA-256 for every member; written last |
-
-**Not inside:** the code (`arc/`, `plugins/`: reinstall it from your repositories at the versions in `plugins.lock`), logs, `.venv`, and files kept in S3 (`filer_default_storage = s3`; the command says so; use the bucket's versioning or replication).
-
-```bash
-export ARC_BACKUP_PASSPHRASE='a long passphrase, at least 12 characters'   # or --passphrase-file, or it asks
-arc backup create --keep 14      # backups/full/arc-backup-<project>-<time>.tar, and delete all but the newest 14
-arc backup verify backups/full/arc-backup-shop-20261107T020000Z.tar
+```
+backups/20261202T091500Z/
+    db-20261202T091500Z.tar.zst.enc         the whole PostgreSQL database (pg_dump, custom format)
+    files-20261202T091500Z.tar.zst.enc      the filer's local files (read after the dump, so every row has its file)
+    settings-20261202T091500Z.tar.zst.enc   the settings store (a consistent SQLite snapshot; secrets stay encrypted inside it),
+                                            config/*.toml, arc.toml and plugins.lock
+    key.enc                                 the master key, wrapped with your passphrase (scrypt + AES-256-GCM)
+    manifest.json                           what is in the folder, with a SHA-256 for every archive
 ```
 
-`create` never overwrites a backup, refuses a short passphrase before it dumps anything, adds `backups/full/*` to `.gitignore`, and needs `pg_dump` on the machine (`apt install postgresql-client`), at the same major version as the server or newer: PostgreSQL's own tools refuse to dump a newer server (`aborting because of server version mismatch`), so after moving to a newer PostgreSQL install its client tools too (on Ubuntu 22.04 the distribution's `postgresql-client` is version 14; the PostgreSQL apt repository has the others). `verify` re-reads every checksum, opens the key with your passphrase, checks that the settings store is intact and that the database dump is a readable `pg_dump` archive. It exits 1 on any problem, so it can sit in a schedule.
+Each archive is compressed (zstd) and then encrypted with AES-256-GCM under a key derived from the **master key**. `--no-encrypt` writes plain `.tar.zst` files instead (`key.enc` is still written: the database and settings still hold values only the master key can read). A restore refuses a file that was cut short, extended, reordered or altered, and says which master key it needs.
 
-**What the passphrase protects.** Only the master key. The database dump and the files are not encrypted (they hold your business data and password hashes), and the checksums detect damage, not tampering. Keep the file on encrypted storage, or encrypt it before it leaves the machine, for example `age -p -o backup.tar.age backup.tar`. **Lose the passphrase and the secrets cannot be recovered**; store it somewhere other than the server it protects.
+**Not inside:** the code (`arc/`, `plugins/`: reinstall it from your repositories at the versions in `plugins.lock`), logs, `.venv`, and files kept in S3 or Crate (`filer_default_storage`; the command says so; use the bucket's versioning or replication).
+
+```bash
+export ARC_BACKUP_PASSPHRASE='a long passphrase, at least 12 characters'   # or --passphrase-file, or it asks (twice)
+arc backup                       # all three, encrypted
+arc backup --db --settings       # only some: --db, --files, --settings
+arc backup --keep 14             # afterwards delete all but the newest 14 backup folders
+arc backup --no-encrypt          # plain archives (a restore warns, and cannot tell if they were tampered with)
+```
+
+It never overwrites a backup, refuses a short passphrase before it dumps anything, adds `backups/*` to `.gitignore`, and needs `pg_dump` on the machine (`apt install postgresql-client`), at the same major version as the server or newer: PostgreSQL's own tools refuse to dump a newer server (`aborting because of server version mismatch`), so after moving to a newer PostgreSQL install its client tools too (on Ubuntu 22.04 the distribution's `postgresql-client` is version 14; the PostgreSQL apt repository has the others).
+
+**What protects what.** The archives are protected by the master key; `key.enc` is the master key protected by your passphrase. Keep `key.enc` and the passphrase somewhere other than the archives: anyone with both can read everything, and **lose both (or the key itself) and the backup cannot be opened**: there is no recovery. A plain (`--no-encrypt`) archive is protected by nothing: its checksums detect damage, not tampering.
 
 **Keep a copy somewhere else.** A backup on the same disk as the database is not a backup. Copy it off the machine (`rsync`, `rclone`, an object-store bucket with versioning). Schedule it, for example from cron as the project's owner, with the passphrase in a file only that user can read:
 
 ```bash
 # /etc/cron.d/arc-backup  (the passphrase file: mode 600, owned by the project owner, outside the project)
-30 2 * * *  shop  cd /srv/shop && "$(command -v arc)" backup create --passphrase-file /etc/arc/backup.pass --keep 14 && rsync -a backups/full/ backup-host:/srv/arc-backups/shop/
+30 2 * * *  shop  cd /srv/shop && "$(command -v arc)" backup --passphrase-file /etc/arc/backup.pass --keep 14 && rsync -a backups/ backup-host:/srv/arc-backups/shop/
 ```
 
-### The restore drill
+### Restoring
 
-Do this once now, and again after any large change; a backup nobody has restored is a hope. It uses a **new empty database and a new directory**, so it cannot touch the live site:
+`arc restore` restores into **the project you run it in**: on a new machine, install arc, run `arc init` (optionally with the old master key: `--master-key-file`), set `pgdb_dsn` to the new, empty database, then:
 
 ```bash
-createdb -O shop shop_restore_test         # an empty database (as a role that may create one)
-arc backup restore backups/full/arc-backup-shop-20261107T020000Z.tar \
-    --into /srv/shop-restore-test \
-    --database-url postgresql://shop:PASSWORD@localhost/shop_restore_test
+arc restore backups/20261202T091500Z/db-20261202T091500Z.tar.zst.enc          # the database only (the default)
+arc restore DB_FILE --files FILES_FILE                                         # database and files
+arc restore DB_FILE --settings SETTINGS_FILE                                   # database and settings
+arc restore --files FILES_FILE --settings SETTINGS_FILE                        # no database: files and settings only
+arc restore DB_FILE --check                                                    # read and verify everything, change nothing
 ```
 
-It verifies every checksum and decrypts the key **before it writes anything**; a wrong passphrase or a damaged file changes nothing. Then bring the code back and look at it:
+- **The database** goes into the one `pgdb_dsn` names (never anywhere else), refuses a target that already has tables unless `--force` (which replaces them), restores without the original owners and grants, and stops at the first error rather than leave a half-restored database. A dump `pg_restore` cannot read is caught before anything changes.
+- **Files** go where this project keeps them (`filer_local_root`, else `files/`); a file that already exists is left alone unless `--force`.
+- **Settings** are merged: a key in the backup overwrites the same key here, keys only here stay. `config/*.toml` are written over this project's. `arc.toml` and `plugins.lock` are **not** restored: they say which project this is and which plugins its code has.
+- **Secrets are never restored by default** (nor are operator-only settings such as `restart_command` and `filer_local_root`). `--secrets` restores them, after a warning, and asks for confirmation (`--yes` for scripts). They include connection strings such as `pgdb_dsn` and `redix_url` that point at the *backup's* servers: remap them afterwards, or skip them with `--exclude pgdb_dsn --exclude redix_url` (repeatable, or comma-separated).
 
-```bash
-cd /srv/shop-restore-test
-# reinstall arc/ and plugins/ from your repositories at the versions in .arc/plugins.lock, then:
-arc doctor && arc pgdb status && arc status
-arc run --port 8011                         # a different port, then sign in as a real user
-```
+**Which master key opens the backup.** The key this project already has is tried first (each archive records a one-way fingerprint of its key, so this costs nothing); if it is the backup's key too, there are no prompts. Otherwise you are asked for the backup's master key (hidden prompt, or `--key-file` with the 64-hex key, or the backup's `key.enc` plus its passphrase). A wrong key changes nothing.
 
-The restored project's `pgdb_dsn` points at the database you named, never the original, and an absolute `filer_local_root` is repointed at where the files now are. When you are satisfied: `dropdb shop_restore_test && rm -rf /srv/shop-restore-test`.
+When a **database** is restored with another project's key, this project **adopts that key**: values the old project encrypted with `arc.encrypt()` live in the restored database and only open with it. Every secret already stored here is re-encrypted under the new key (the same routine as `arc master-key rotate`), requests that read a secret during the switch can fail, and the key this project had is shown **once** at the end (or written to `--old-key-file PATH`, required when output is not a terminal). A files-only or settings-only restore never changes this project's key: the key only opens the backup, and any secrets restored are re-encrypted under the key this project keeps.
 
-Restore refuses to guess: it needs `--database-url` explicitly (a backup never goes back to its original database on its own), refuses a target that already has tables or a directory that already has `.arc/` unless you pass `--force` (which replaces them), restores without the original owners and grants (so a new machine without the old role works) and stops at the first error rather than leave a half-restored database, and rejects archive paths that would write outside the target directory. `--skip-database` / `--skip-files` restore only part. To restore **into production** after a disaster, point `--database-url` at the new empty production database and `--into` at the new project directory.
+Do the drill once now, and again after any large change; a backup nobody has restored is a hope. Use a **new empty database and a new directory**, so it cannot touch the live site. After a restore, reinstall the code, then `arc doctor`, `arc pgdb status` and `arc status`, and restart so every process reads the restored state.
 
-**Measured.** On this project's own data (a 205-route gateway, 2,673 uploaded files): the backup was 20.8 MiB, 2,682 members, made in 2.0 s and verified in 0.9 s. The restore is exercised automatically (`tests/integration/test_backup_restore_drill.py`, 13 tests) against a private PostgreSQL server started for the test: a project is backed up with the real commands, restored into a *different* database and directory, then booted, its rows read back and a secret decrypted with the restored key; a live database is refused, a wrong passphrase and a flipped byte change nothing, and a dump `pg_restore` cannot read is caught by `verify`. Not run: a restore on a second machine, a backup of a multi-gigabyte database (the time and size grow with it), and the `cron` line above.
+**The master key** can be chosen when a project is created (`arc init`, prompt or `--master-key-file`, so a new site can use the old site's key from the start) and changed later with `arc master-key rotate`.
+
+**Tested.** The restore is exercised automatically (`tests/integration/test_backup_restore_drill.py`) against a private PostgreSQL server started for the test: a project is backed up with the real command, restored into a *different* running project (its own key and database), then booted, its rows read back, and a value the old project encrypted with `arc.encrypt()` decrypted with the adopted key; a database in use is refused, a wrong key, a flipped byte and a dump `pg_restore` cannot read change nothing. Not run: a restore on a second machine, a backup of a multi-gigabyte database (the time and size grow with it), and the `cron` line above.
 
 ---
 
@@ -589,7 +595,7 @@ Boot says so if the DSN is set and the package is missing (errors are still coun
 | The site answers and can reach its dependencies | An external uptime monitor on `GET https://app.example.com/readyz` (`200` = PostgreSQL and Redis answered; `/healthz` only says the process is alive) | an outage, or the database or Redis being unreachable |
 | Something is failing | cron, hourly: `arc errors --hours 1 --check` | a new bug, a job failing every run |
 | The processes are what was deployed | `arc status` (exits 1 on a failed unit or a wrong count) | a dead worker or scheduler |
-| The backup is still good | `arc backup verify` on the newest file after each backup | a backup that stopped being written or is damaged |
+| The backup is still good | `arc restore <newest db file> --check` after each backup (reads and authenticates everything, changes nothing) | a backup that stopped being written or is damaged |
 | Trends and rates | Prometheus scraping `/metrics` (from this machine, or from an address in `deploy_metrics_allow`) | error rate, 5xx share, database pool saturation |
 
 ```bash
@@ -625,7 +631,7 @@ groups:
 **`permission denied to create extension "pgcrypto"`** during `arc pgdb migrate`
 The database is not owned by the role ARC connects as. Fix it with `sudo -u postgres psql -c 'ALTER DATABASE arc OWNER TO arc'`, or recreate it as in step 4.
 
-**`pg_dump: error: aborting because of server version mismatch`** from `arc backup create` or `arc pgdb backup`
+**`pg_dump: error: aborting because of server version mismatch`** from `arc backup` or `arc pgdb backup`
 The backup tool is older than the server: PostgreSQL's own tools refuse to dump a newer server. Install `postgresql-client-<server major>` (on Ubuntu 22.04 from the PostgreSQL apt repository, see step 1). Both commands print this advice under the tool's own error line, and exit with code 1.
 
 **`'pgdb_dsn' is not set`** (or `Warning: arc stubs failed to regenerate IDE stubs` while installing)

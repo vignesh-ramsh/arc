@@ -427,8 +427,8 @@ class TestCreatingTheRestPrivately:
         result = CliRunner().invoke(cli.app, ["init", str(project), "--kernel-repo", "https://example.invalid/arc.git"])
         assert result.exit_code == 0, result.output
         assert mode(project / "logs") == 0o750
-        for d in ("backups", "backups/db", "backups/files"):
-            assert mode(project / d) == 0o700
+        assert mode(project / "backups") == 0o700
+        assert sorted(p.name for p in (project / "backups").iterdir()) == [".gitkeep"]  # no db/files/full sub-folders any more
         assert permissions.audit_project(project) == []
 
     def test_log_files_are_created_closed_to_other_users(self, tmp_path, umask):

@@ -69,6 +69,26 @@ def read_master_key(mkey_path: Path) -> bytes:
     return raw
 
 
+def parse_master_key(text: str) -> str:
+    """The master key as `.arc/arc.mkey` holds it - 64 lower-case hex characters, the 32 random bytes - from
+    what a person typed or a file held. Surrounding whitespace and letter case are forgiven; anything else
+    that is not exactly 32 bytes of hex is refused, because a short or guessable key would protect nothing."""
+    cleaned = text.strip().lower()
+    try:
+        raw = bytes.fromhex(cleaned)
+    except ValueError as exc:
+        raise SecretsError("A master key is 64 hexadecimal characters (0-9, a-f).") from exc
+    if len(raw) != 32:
+        raise SecretsError(f"A master key is 32 bytes (64 hexadecimal characters); this one is {len(raw)} bytes.")
+    return cleaned
+
+
+def fernet_for_key(key_hex: str) -> Fernet:
+    """The Fernet that `arc.store` uses for the secret table, for a master key given as hex text (see
+    parse_master_key) rather than read from the key file. Used by key rotation, which holds two keys at once."""
+    return Fernet(base64.urlsafe_b64encode(bytes.fromhex(parse_master_key(key_hex))))
+
+
 def _fernet_from_mkey(mkey_path: Path) -> Fernet:
     """Memoized on (mtime_ns, size) — see _fernet_cache's own comment. A
     missing/unreadable key file falls through to the uncached path so
