@@ -2,28 +2,51 @@
 #
 # arc-server-setup.sh
 # ---------------------------------------------------------------------------
-# Provisions a fresh Linux server with:
+# Provisions a machine with:
 #   1. Python 3.12 (uses the system one if already present, else uv-managed)
-#   2. uv, installed system-wide (symlinked into /usr/local/bin)
-#   3. The `arc` CLI, built from the kernel repo, also system-wide
+#   2. uv
+#   3. The `arc` CLI, built from the kernel repo
 #
-# After this script finishes, ANY user who logs into this server can run
-# `arc init myproject` immediately — no per-user setup, no shell profile
-# edits, no activating anything first.
+# LINUX (a fresh server): run as root. Everything is installed system-wide
+# (/opt/arc, symlinks in /usr/local/bin, ARC_KERNEL_REPO in /etc/profile.d),
+# so ANY user who logs into the server can run `arc init myproject`
+# immediately — no per-user setup, no shell profile edits.
 #
-# Usage:
-#   sudo ARC_KERNEL_REPO=git@github.com:you/kernel.git ./arc-server-setup.sh
-#   sudo ARC_KERNEL_REPO=/some/local/path ./arc-server-setup.sh
+#   sudo ARC_KERNEL_REPO=git@github.com:you/kernel.git ./setup.sh
+#   sudo ARC_KERNEL_REPO=/some/local/path ./setup.sh
 #
-# Safe to re-run: pulls latest instead of re-cloning, re-installs editable
-# in place, overwrites symlinks idempotently.
+# macOS (a personal Mac): run as YOUR USER, without sudo. There is no
+# shared-server story on a Mac, and /usr/local/bin and /etc/profile.d are not
+# where a Mac user's tools live, so everything goes under your home folder
+# instead (~/.local/share/arc, symlinks in ~/.local/bin, ARC_KERNEL_REPO and
+# PATH in your shell profile). Needs git (`xcode-select --install`, or
+# `brew install git`).
+#
+#   ARC_KERNEL_REPO=git@github.com:you/kernel.git ./setup.sh
+#
+# Safe to re-run on both: pulls latest instead of re-cloning, re-installs
+# editable in place, overwrites symlinks idempotently, never duplicates the
+# shell-profile block.
 # ---------------------------------------------------------------------------
 
 set -euo pipefail
 
+OS="$(uname -s)"
+case "$OS" in
+  Linux|Darwin) ;;
+  *) echo "[arc-setup] ERROR: unsupported OS '$OS' (Linux and macOS only; on Windows use WSL2)." >&2; exit 1 ;;
+esac
+
 ARC_KERNEL_REPO="${ARC_KERNEL_REPO:-}"
 ARC_KERNEL_BRANCH="${ARC_KERNEL_BRANCH:-main}"
-ARC_INSTALL_DIR="${ARC_INSTALL_DIR:-/opt/arc}"
+if [ "$OS" = "Darwin" ]; then
+  # per-user: nothing here needs root, and /opt is not writable without it
+  ARC_INSTALL_DIR="${ARC_INSTALL_DIR:-$HOME/.local/share/arc}"
+  LINK_DIR="${ARC_LINK_DIR:-$HOME/.local/bin}"
+else
+  ARC_INSTALL_DIR="${ARC_INSTALL_DIR:-/opt/arc}"
+  LINK_DIR="${ARC_LINK_DIR:-/usr/local/bin}"
+fi
 PYTHON_VERSION="3.12"
 
 # If uv ends up downloading a managed Python (see below), force it to land
@@ -48,9 +71,13 @@ die()  { echo -e "${C_RED}[arc-setup] ERROR:${C_RESET} $1" >&2; exit 1; }
 # exact same path as the source (e.g. a prior run already symlinked it, or it
 # was pre-installed there some other way). That failure is otherwise fatal
 # under `set -e`, so every symlink in this script goes through this guard.
+# `readlink -f` exists on Linux and on macOS 12.3+; older macOS falls back to python.
+real_path() {
+  readlink -f "$1" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
 safe_symlink() {
   local src="$1" dst="$2"
-  if [ -e "$dst" ] && [ "$(readlink -f "$src")" = "$(readlink -f "$dst")" ]; then
+  if [ -e "$dst" ] && [ "$(real_path "$src")" = "$(real_path "$dst")" ]; then
     return 0
   fi
   ln -sf "$src" "$dst"
@@ -59,12 +86,20 @@ safe_symlink() {
 # ---------------------------------------------------------------------------
 # Pre-flight
 # ---------------------------------------------------------------------------
-if [ "$(id -u)" -ne 0 ]; then
-  die "Run as root: sudo ARC_KERNEL_REPO=<url> $0"
-fi
-
-if [ -z "$ARC_KERNEL_REPO" ]; then
-  die "ARC_KERNEL_REPO is not set.\n  Usage: sudo ARC_KERNEL_REPO=<git-url-or-path> $0"
+if [ "$OS" = "Darwin" ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    die "Run this as your normal user, not root: on macOS it installs under your home folder (a root install would leave root-owned files in it).\n  Usage: ARC_KERNEL_REPO=<git-url-or-path> $0"
+  fi
+  if [ -z "$ARC_KERNEL_REPO" ]; then
+    die "ARC_KERNEL_REPO is not set.\n  Usage: ARC_KERNEL_REPO=<git-url-or-path> $0"
+  fi
+else
+  if [ "$(id -u)" -ne 0 ]; then
+    die "Run as root: sudo ARC_KERNEL_REPO=<url> $0"
+  fi
+  if [ -z "$ARC_KERNEL_REPO" ]; then
+    die "ARC_KERNEL_REPO is not set.\n  Usage: sudo ARC_KERNEL_REPO=<git-url-or-path> $0"
+  fi
 fi
 
 log "Target: $ARC_KERNEL_REPO (branch: $ARC_KERNEL_BRANCH)"
@@ -78,8 +113,8 @@ log "Install directory: $ARC_INSTALL_DIR"
 # permission bits, and blocks execution even for root. Better to fail loudly
 # here, before doing any work, than to silently produce a broken install.
 # ---------------------------------------------------------------------------
-mkdir -p "$ARC_INSTALL_DIR"
-if command -v findmnt >/dev/null 2>&1; then
+mkdir -p "$ARC_INSTALL_DIR" "$LINK_DIR"
+if [ "$OS" = "Linux" ] && command -v findmnt >/dev/null 2>&1; then
   MOUNT_OPTS="$(findmnt -no OPTIONS --target "$ARC_INSTALL_DIR" 2>/dev/null || true)"
   if echo "$MOUNT_OPTS" | grep -qw noexec; then
     MOUNT_TARGET="$(findmnt -no TARGET --target "$ARC_INSTALL_DIR" 2>/dev/null)"
@@ -93,10 +128,13 @@ sudo ARC_KERNEL_REPO=... ARC_INSTALL_DIR=/usr/local/arc $0"
 fi
 
 # ---------------------------------------------------------------------------
-# git (install via apt if missing and apt is available)
+# git (install via apt if missing and apt is available; macOS: it comes with
+# the Xcode command line tools, which only the user can approve)
 # ---------------------------------------------------------------------------
 if ! command -v git >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then
+  if [ "$OS" = "Darwin" ]; then
+    die "git not found. Install the Xcode command line tools (run: xcode-select --install) or 'brew install git', then re-run."
+  elif command -v apt-get >/dev/null 2>&1; then
     log "Installing git via apt..."
     apt-get update -qq && apt-get install -y -qq git
   else
@@ -106,8 +144,8 @@ fi
 log "git: $(git --version)"
 
 # ---------------------------------------------------------------------------
-# uv — installed once, then symlinked into /usr/local/bin so every user
-# (not just root, and not just this login shell) can reach it.
+# uv — installed once, then symlinked into $LINK_DIR (Linux: /usr/local/bin so
+# every user, not just root, can reach it; macOS: ~/.local/bin, uv's own home).
 # ---------------------------------------------------------------------------
 if ! command -v uv >/dev/null 2>&1; then
   log "Installing uv..."
@@ -118,12 +156,12 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 command -v uv >/dev/null 2>&1 || die "uv installed but not found on PATH — check the installer output above."
 
-safe_symlink "$(command -v uv)" /usr/local/bin/uv
-if ! /usr/local/bin/uv --version >/dev/null 2>&1; then
-  die "uv was symlinked to /usr/local/bin/uv but failed to execute from there \
-— check for noexec: findmnt -T /usr/local/bin"
+safe_symlink "$(command -v uv)" "$LINK_DIR/uv"
+if ! "$LINK_DIR/uv" --version >/dev/null 2>&1; then
+  die "uv was symlinked to $LINK_DIR/uv but failed to execute from there \
+— on Linux check for noexec: findmnt -T $LINK_DIR"
 fi
-log "uv: $(uv --version), symlinked to /usr/local/bin/uv"
+log "uv: $(uv --version), symlinked to $LINK_DIR/uv"
 
 # ---------------------------------------------------------------------------
 # Python 3.12 — prefer whatever's already on the system; only fall back to
@@ -140,7 +178,7 @@ else
   log "No python3.12 found — asking uv to install one..."
   if ! uv python install "$PYTHON_VERSION"; then
     die "Could not install python $PYTHON_VERSION via uv (likely a network/firewall issue). \
-On Ubuntu, try: apt-get install -y python${PYTHON_VERSION} (add the deadsnakes PPA on older releases), then re-run this script."
+On Ubuntu, try: apt-get install -y python${PYTHON_VERSION} (add the deadsnakes PPA on older releases); on macOS, try: brew install python@${PYTHON_VERSION}. Then re-run this script."
   fi
 fi
 
@@ -173,11 +211,14 @@ fi
 log "Installing arc (editable) into the shared venv..."
 uv pip install --python "$VENV_DIR/bin/python" --editable "$KERNEL_DIR"
 
-safe_symlink "$VENV_DIR/bin/arc" /usr/local/bin/arc
+safe_symlink "$VENV_DIR/bin/arc" "$LINK_DIR/arc"
 
-# Every user needs read+execute on this tree to actually run the venv's
-# python and load the editable-installed source files.
-chmod -R a+rX "$ARC_INSTALL_DIR"
+# Linux: every user needs read+execute on this tree to actually run the venv's
+# python and load the editable-installed source files. (macOS: it is your own
+# home folder; nothing to open up.)
+if [ "$OS" = "Linux" ]; then
+  chmod -R a+rX "$ARC_INSTALL_DIR"
+fi
 
 # ---------------------------------------------------------------------------
 # Real self-test — not a cosmetic check. A previous version of this script
@@ -186,7 +227,7 @@ chmod -R a+rX "$ARC_INSTALL_DIR"
 # being checked. This is what should have caught the noexec/permission
 # problem the FIRST time instead of falsely reporting success.
 # ---------------------------------------------------------------------------
-if ! /usr/local/bin/arc --help >/dev/null 2>&1; then
+if ! "$LINK_DIR/arc" --help >/dev/null 2>&1; then
   echo >&2
   echo "--- diagnostics ---" >&2
   command -v namei >/dev/null 2>&1 && namei -l "$VENV_DIR/bin/python" >&2
@@ -201,15 +242,46 @@ ARC_INSTALL_DIR if present, or (2) an AppArmor/SELinux policy blocking \
 execution from this path — check the AppArmor output above, or run \
 'sudo dmesg | grep -i apparmor' after attempting to run arc manually."
 fi
-log "arc verified working (executed successfully as root), symlinked to /usr/local/bin/arc"
+log "arc verified working (executed successfully), symlinked to $LINK_DIR/arc"
 
 # ---------------------------------------------------------------------------
 # ARC_KERNEL_REPO, system-wide — so no user ever needs --kernel-repo by hand
 # ---------------------------------------------------------------------------
-cat > /etc/profile.d/arc.sh << EOF
+if [ "$OS" = "Darwin" ]; then
+  # No /etc/profile.d on a Mac: put a clearly-marked block in the user's own shell profile, once.
+  case "$(basename "${SHELL:-/bin/zsh}")" in
+    bash) PROFILE="$HOME/.bash_profile" ;;
+    *)    PROFILE="$HOME/.zshrc" ;;
+  esac
+  BEGIN="# >>> arc setup >>>"; END="# <<< arc setup <<<"
+  touch "$PROFILE"
+  if grep -qF "$BEGIN" "$PROFILE"; then
+    # drop our own previous block, leave everything else in the file alone
+    python3 - "$PROFILE" "$BEGIN" "$END" <<'PYBLOCK'
+import pathlib
+import sys
+
+path, begin, end = sys.argv[1:4]
+text = pathlib.Path(path).read_text()
+head, _, rest = text.partition(begin)
+_, _, tail = rest.partition(end)
+pathlib.Path(path).write_text(head + tail.lstrip("\n"))
+PYBLOCK
+  fi
+  {
+    echo "$BEGIN"
+    echo "export ARC_KERNEL_REPO=\"$ARC_KERNEL_REPO\""
+    echo "case \":\$PATH:\" in *\":$LINK_DIR:\"*) ;; *) export PATH=\"$LINK_DIR:\$PATH\" ;; esac"
+    echo "$END"
+  } >> "$PROFILE"
+  ENV_WHERE="$PROFILE"
+else
+  cat > /etc/profile.d/arc.sh << EOF
 export ARC_KERNEL_REPO="$ARC_KERNEL_REPO"
 EOF
-chmod 644 /etc/profile.d/arc.sh
+  chmod 644 /etc/profile.d/arc.sh
+  ENV_WHERE="/etc/profile.d/arc.sh"
+fi
 
 # ---------------------------------------------------------------------------
 # Done
@@ -219,17 +291,27 @@ log "Setup complete."
 echo
 echo "  Kernel source : $KERNEL_DIR"
 echo "  Shared venv   : $VENV_DIR"
-echo "  arc binary    : /usr/local/bin/arc -> $VENV_DIR/bin/arc"
-echo "  uv binary     : /usr/local/bin/uv"
+echo "  arc binary    : $LINK_DIR/arc -> $VENV_DIR/bin/arc"
+echo "  uv binary     : $LINK_DIR/uv"
 if [ -d "$UV_PYTHON_INSTALL_DIR" ] && [ -n "$(ls -A "$UV_PYTHON_INSTALL_DIR" 2>/dev/null)" ]; then
-  echo "  Managed Python: $UV_PYTHON_INSTALL_DIR (world-readable, not under /root)"
+  if [ "$OS" = "Linux" ]; then
+    echo "  Managed Python: $UV_PYTHON_INSTALL_DIR (world-readable, not under /root)"
+  else
+    echo "  Managed Python: $UV_PYTHON_INSTALL_DIR"
+  fi
 fi
-echo "  ARC_KERNEL_REPO set system-wide via /etc/profile.d/arc.sh"
-echo
-warn "Open a NEW shell (or 'source /etc/profile.d/arc.sh') for ARC_KERNEL_REPO to take effect."
-warn "Run 'arc init' as your NORMAL user — do not use sudo. sudo resets the environment by"
-warn "default, so ARC_KERNEL_REPO won't carry through anyway, and root-owned project files"
-warn "will just cause permission headaches for your own later work."
+if [ "$OS" = "Darwin" ]; then
+  echo "  ARC_KERNEL_REPO and PATH set for your user in $ENV_WHERE"
+  echo
+  warn "Open a NEW terminal (or 'source $ENV_WHERE') for ARC_KERNEL_REPO and PATH to take effect."
+else
+  echo "  ARC_KERNEL_REPO set system-wide via $ENV_WHERE"
+  echo
+  warn "Open a NEW shell (or 'source $ENV_WHERE') for ARC_KERNEL_REPO to take effect."
+  warn "Run 'arc init' as your NORMAL user — do not use sudo. sudo resets the environment by"
+  warn "default, so ARC_KERNEL_REPO won't carry through anyway, and root-owned project files"
+  warn "will just cause permission headaches for your own later work."
+fi
 echo
 echo "Then, from any directory, as a normal user, run:"
 echo "  arc init myproject"

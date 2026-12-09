@@ -183,6 +183,9 @@ class TestCommands:
             deploy, "install_split", lambda **kw: calls.append(("install", kw)) or []
         )
         monkeypatch.setattr(deploy, "enable_linger", lambda user: calls.append(("linger", user)))
+        # these tests are about systemd; the macOS flavour is in test_deploy_launchd.py
+        monkeypatch.setattr(deploy, "dev_scope", deploy.user_scope)
+        monkeypatch.setattr(cli.sys, "platform", "linux")  # `deploy prod` refuses on macOS
         # booting the project to read the gateway's routes is covered in test_nginx_routes.py
         monkeypatch.setattr(deploy, "read_gateway_routes", lambda root, arc_bin, **kw: deploy.RoutePlan())
         return project, calls

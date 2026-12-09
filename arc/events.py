@@ -74,6 +74,7 @@ import json
 import logging
 import os
 import signal as _signal
+import subprocess
 import sys
 import threading
 import time
@@ -296,7 +297,7 @@ def _pid_start_time(pid: int) -> int | None:
     try:
         raw = Path(f"/proc/{pid}/stat").read_text()
     except OSError:
-        return None
+        return _pid_start_time_from_ps(pid) if sys.platform == "darwin" else None
     # comm (field 2) is parenthesized and may itself contain ')' — split
     # on the LAST ')' (the standard /proc/stat parsing rule) so a comm
     # like "some)thing" can never misalign every field after it.
@@ -304,6 +305,27 @@ def _pid_start_time(pid: int) -> int | None:
     try:
         return int(fields_after_comm[19])  # starttime: 22nd field overall, 20th after comm
     except (IndexError, ValueError):
+        return None
+
+
+def _pid_start_time_from_ps(pid: int) -> int | None:
+    """The same identity check for macOS, which has no /proc: the process's start time from
+    `ps -o lstart=` (e.g. `Tue Dec  9 12:10:03 2026`) as whole seconds since the epoch. A different unit
+    from the Linux value, which is fine: a recorded value is only ever compared with one read on the same
+    machine. None if `ps` cannot answer (the pid is gone, or `ps` is missing)."""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5, env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = " ".join(result.stdout.split())
+    if result.returncode != 0 or not text:
+        return None
+    try:
+        return int(time.mktime(time.strptime(text, "%a %b %d %H:%M:%S %Y")))
+    except ValueError:
         return None
 
 

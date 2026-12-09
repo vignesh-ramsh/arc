@@ -1,6 +1,6 @@
 # Installing ARC
 
-ARC is a plugin platform: a small Python **kernel** (the `arc` command) plus **plugins** that each add one capability — database access, an HTTP server, user accounts, background jobs, and so on. This guide takes a blank Linux machine to a running ARC with a working **Admin Console** in your browser.
+ARC is a plugin platform: a small Python **kernel** (the `arc` command) plus **plugins** that each add one capability — database access, an HTTP server, user accounts, background jobs, and so on. This guide takes a blank Linux or macOS machine to a running ARC with a working **Admin Console** in your browser.
 
 ```
 Browser ──HTTP──► gateway (:8001) ──► relay ──► pgdb ──► PostgreSQL
@@ -33,23 +33,25 @@ Then: [verify](#verify-everything), [keep it running and put it on the internet]
 
 | Component | Needed for | Version |
 |---|---|---|
-| Linux | everything | Ubuntu 22.04 tested. Windows: use WSL2 (native Windows is not tested). |
+| Linux or macOS | everything | Ubuntu 22.04 tested on Linux. macOS 26 on Apple silicon with Homebrew: the parts listed under *macOS* below were run. Windows: use WSL2 (native Windows is not tested). |
 | Python | the kernel and every plugin | **3.12 or newer** (`uv` can fetch it for you) |
 | [uv](https://docs.astral.sh/uv/) | builds the project environment (`arc init` / `arc install` call `uv sync`); supplies Python 3.12 if needed | any recent version |
 | git | `arc init` and `arc install` clone repositories | any |
 | PostgreSQL | all data (the `pgdb` plugin) | **14 and 18 tested** (14.24 and 18.6). 13 and 15 to 17 should work, see the note in step 4. PostgreSQL 14's last release is 12 November 2026. |
-| Redis or Valkey | caching, locks, rate limiting, background jobs (the `redix` and `lineup` plugins) | Redis 6.0 tested. Valkey is supported but was not tested. |
+| Redis or Valkey | caching, locks, rate limiting, background jobs (the `redix` and `lineup` plugins) | Redis 6.0 tested on Linux. Valkey 9.2.1 was installed and run on macOS (see below); ARC talks to either. |
 | Node.js + Yarn 1 | **only** to build the Admin UI | Node 20 (the UI pins `20.20.2` in `.nvmrc`), Yarn 1.x ("classic") |
 
 You do not need a compiler or any `-dev` libraries: every Python dependency installs from a prebuilt wheel.
 
 **How this guide was checked.** The steps below were run from an empty directory against a freshly initialised, private PostgreSQL 14.24 and Redis 6.0.16, on Ubuntu 22.04 with Python 3.12, Node 20.20.2 and Yarn 1.22.22 — ending in a real login and successful calls to the Admin API. In that run the repositories were cloned from local copies confirmed to be at the same commits as GitHub's `main`. Step 3 was then checked separately against the published PyPI package, version 0.1.1: `pip install arc-kernel` inside a Python 3.12 virtualenv, `uv tool install arc-kernel`, and the failure quoted there on Python 3.10; then `arc init` with the kernel cloned straight from GitHub (it wrote `.vscode/settings.json` and `.gitignore` excluded the settings store), `arc install` of `pgdb` from GitHub, and `arc doctor` (the later steps were not repeated on that second project). Things that were **not** run are marked *(not run)*: `arc deploy prod` (system-wide units, nginx and certbot — its units were checked with `systemd-analyze verify` and unit tests only), the server-wide `setup.sh`, Valkey, and every OS other than Ubuntu. `arc deploy dev` was run against a scratch project and driven through crash tests under a real `systemd --user` manager, and `arc deploy dev --enable` was used to switch a running server from the old single `arc run` unit (about 9 seconds of downtime for the switch). PostgreSQL 18.6 (the official container image) was then checked separately against a private copy of a project: the whole integration suite, every plugin's migration onto an empty database, `arc doctor --deep` and `arc health`, a real login, Admin API writes with audit history and trash, a foreign-key refusal, a background job with a signed file download, and `arc backup create`, `verify` and `restore` into a new database. The reference project's own server was then upgraded from 14 to 18.6 in place with `pg_upgradecluster` (see [Upgrading PostgreSQL from 14](#upgrading-postgresql-from-14)), and its integration suite passed on the upgraded server. Step 1's apt commands for 18 were run on that machine, which already had 14, so a clean machine with only 18 was not; the role and database of step 4 were created by hand in the 18 container. 13 and 15 to 17 were not run.
 
+**macOS.** On macOS 26 (Apple silicon, Homebrew) these were run: `brew install postgresql@18 valkey`, `setup.sh`, `plugins/redix/deploy/install-valkey.sh` (twice, to check it changes nothing the second time), `arc deploy dev --enable` on a real project, then `arc status`, `arc restart` and `arc deploy restart` against the processes launchd started, with a real PostgreSQL connection, and the unit tests for the launchd side (`tests/test_deploy_launchd.py`, with a fake `launchctl`, plus one opt-in test against the real launchd). **Not run on macOS:** this guide from a blank machine (steps 4 to 9 were not repeated there), `arc deploy prod` (Linux only), scheduled backups, and Intel Macs. Where a step differs on a Mac it says *On macOS* below.
+
 ---
 
 ## 1. Install the system packages
 
-On Ubuntu or Debian:
+**On Ubuntu or Debian:**
 
 ```bash
 sudo apt update
@@ -70,9 +72,27 @@ redis-cli ping
 
 `pg_isready` should say `accepting connections` and `redis-cli ping` should answer `PONG`.
 
-> **Other systems** *(not run)*. ARC needs PostgreSQL's **`pgcrypto`** extension. On Debian and Ubuntu it ships inside the main server package. On Fedora/RHEL install `postgresql18-contrib` as well. On macOS, `brew install postgresql@18 redis` works the same way. For Valkey, install it in place of Redis — ARC talks to either, and `arc redix connect` accepts `redis-cli` or `valkey-cli`.
+**On macOS** (Homebrew; run these as your normal user, never with `sudo`):
 
-**Node.js and Yarn** — only needed for step 9. Install Node 20 from your package manager, [nodesource](https://github.com/nodesource/distributions) or [nvm](https://github.com/nvm-sh/nvm), then:
+```bash
+brew install git postgresql@18 valkey
+brew services start postgresql@18
+brew services start valkey
+echo 'export PATH="$(brew --prefix postgresql@18)/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+pg_isready
+valkey-cli ping
+```
+
+`pg_isready` should say `accepting connections` and `valkey-cli ping` should answer `PONG`. `brew services` runs them as LaunchAgents, so they also start when you log in. Four things differ from Linux:
+
+- **`postgresql@18` is keg-only**, so `psql` and `pg_dump` are not on your `PATH` until you add the line above. Its data is in `$(brew --prefix)/var/postgresql@18`, and its `postgresql.conf` and `pg_hba.conf` are in that folder.
+- **Homebrew's `redis` and `valkey` cannot both be linked** (both install `redis-*` commands). If you have `redis`: `brew services stop redis && brew unlink redis`, then install Valkey. `plugins/redix/deploy/install-valkey.sh --replace-redis` does that for you and also applies ARC's recommended Valkey settings (append-only file every second, never evict); without `--replace-redis` it refuses if something already holds port 6379.
+- **Another PostgreSQL may already hold port 5432** (an older `postgresql@16`, say). Two servers cannot share it: stop the other one (`brew services stop postgresql@16`), or give the new one its own port with `port = 5433` in its `postgresql.conf` and use that port in the connection string at step 6.
+- **PostgreSQL's superuser is your own macOS account**, not a `postgres` user, so where this guide says `sudo -u postgres psql`, use plain `psql postgres` on a Mac.
+
+> **Other systems** *(not run)*. ARC needs PostgreSQL's **`pgcrypto`** extension. On Debian and Ubuntu it ships inside the main server package. On Fedora/RHEL install `postgresql18-contrib` as well. Homebrew's PostgreSQL includes it. For Valkey, install it in place of Redis — ARC talks to either, and `arc redix connect` accepts `redis-cli` or `valkey-cli`.
+
+**Node.js and Yarn** — only needed for step 9. Install Node 20 from your package manager (macOS: `brew install node@20`), [nodesource](https://github.com/nodesource/distributions) or [nvm](https://github.com/nvm-sh/nvm), then:
 
 ```bash
 npm install -g yarn
@@ -86,7 +106,7 @@ The Admin UI's lockfile is Yarn 1 (`yarn.lock` begins `# yarn lockfile v1`), so 
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-Open a new shell (or follow the installer's PATH hint), then:
+On macOS `brew install uv` does the same. Open a new shell (or follow the installer's PATH hint), then:
 
 ```bash
 uv --version
@@ -126,7 +146,7 @@ pip install arc-kernel
 uv tool install arc-kernel
 ```
 
-If your shell says `arc: command not found` after (b), run `uv tool update-shell` and open a new shell. Avoid `sudo pip install arc-kernel` into the system Python: recent distributions (Ubuntu 24.04, Debian 12) mark it "externally managed" and refuse global `pip install`s *(not run)*, which is what the virtualenv in (a) sidesteps.
+If your shell says `arc: command not found` after (b), run `uv tool update-shell` and open a new shell. Avoid `sudo pip install arc-kernel` into the system Python: recent distributions (Ubuntu 24.04, Debian 12) mark it "externally managed" and refuse global `pip install`s *(not run)*, which is what the virtualenv in (a) sidesteps. Homebrew's Python is "externally managed" in the same way, so on a Mac use (a) or (b) too.
 
 Use version **0.1.1 or newer** (`pip show arc-kernel`; upgrade with `pip install -U arc-kernel`). 0.1.0 is older than the kernel `arc init` clones, and its `arc init` writes a `.gitignore` that does not exclude `.arc/arc.store.db`, the encrypted settings store.
 
@@ -134,6 +154,8 @@ This global `arc` only bootstraps projects. `arc init` (step 5) clones the kerne
 
 > Setting up a shared server where several people will each create projects? `setup.sh` in this repository installs `uv`, Python 3.12 and `arc` system-wide for every user *(not run)*:
 > `sudo ARC_KERNEL_REPO=https://github.com/vignesh-ramsh/arc.git ./setup.sh`
+>
+> **On macOS** run it as yourself, without `sudo`: `ARC_KERNEL_REPO=https://github.com/vignesh-ramsh/arc.git ./setup.sh`. There is no shared-server case on a Mac, so everything goes under your home folder instead: the kernel and its venv in `~/.local/share/arc`, `arc` and `uv` linked into `~/.local/bin`, and a marked block in `~/.zshrc` (`~/.bash_profile` if your shell is bash) that sets `ARC_KERNEL_REPO` and puts `~/.local/bin` on your `PATH`. It needs `git` (`xcode-select --install`). Re-running it updates the kernel and never duplicates that block. Open a new terminal afterwards.
 
 ## 4. Create the PostgreSQL role and database
 
@@ -141,6 +163,15 @@ Create a dedicated role and a database **owned by that role**:
 
 ```bash
 sudo -u postgres psql <<'SQL'
+CREATE ROLE arc WITH LOGIN PASSWORD 'replace-with-a-strong-password';
+CREATE DATABASE arc OWNER arc ENCODING 'UTF8';
+SQL
+```
+
+On macOS there is no `postgres` user: the server's superuser is your own account, so run `psql postgres` instead of `sudo -u postgres psql`:
+
+```bash
+psql postgres <<'SQL'
 CREATE ROLE arc WITH LOGIN PASSWORD 'replace-with-a-strong-password';
 CREATE DATABASE arc OWNER arc ENCODING 'UTF8';
 SQL
@@ -346,7 +377,7 @@ curl -s http://127.0.0.1:8001/readyz    # {"status":"ok","checks":{"pgdb":"ok","
 
 ## Keep it running and put it on the internet
 
-`arc run` stops when you close the terminal, and if one of its processes keeps crashing it stops everything. For a server people use, let systemd supervise **each process on its own**. Both commands below install one unit per process — the log writer, the gateway, the background-job workers (one set per queue), the scheduler — grouped under `arc-<project>.target`. systemd restarts exactly the process that died; a process that keeps crashing ends as one `failed` unit (5 starts in 120 s) while the rest keep running. In testing against a real `systemd --user` manager, killing a job worker, a web worker, the gateway or the log writer never took the site down for longer than the gateway's own restart (about 4.5 s when the gateway master itself dies), and the other units' restart counters stayed at 0. The user-level commands were run; the system-wide ones need root, so they were checked with systemd's own `systemd-analyze verify` and unit tests, but not run *(not run)*.
+`arc run` stops when you close the terminal, and if one of its processes keeps crashing it stops everything. For a server people use, let a process manager supervise **each process on its own**: systemd on Linux, launchd on macOS (see *On a Mac* below). Both commands below install one unit per process — the log writer, the gateway, the background-job workers (one set per queue), the scheduler — grouped under `arc-<project>.target`. systemd restarts exactly the process that died; a process that keeps crashing ends as one `failed` unit (5 starts in 120 s) while the rest keep running. In testing against a real `systemd --user` manager, killing a job worker, a web worker, the gateway or the log writer never took the site down for longer than the gateway's own restart (about 4.5 s when the gateway master itself dies), and the other units' restart counters stayed at 0. The user-level commands were run; the system-wide ones need root, so they were checked with systemd's own `systemd-analyze verify` and unit tests, but not run *(not run)*.
 
 **Development or a small server: a per-user service** — no root needed:
 
@@ -354,7 +385,15 @@ curl -s http://127.0.0.1:8001/readyz    # {"status":"ok","checks":{"pgdb":"ok","
 arc deploy dev --enable
 ```
 
-This runs **2 web workers, 1 worker per queue and 1 scheduler**, keeps them running across logouts and reboots, and sets `restart_command` so `arc restart` works. Without `--enable` it only writes the units and never changes what is running.
+This runs **2 web workers, 1 worker per queue and 1 scheduler**, keeps them running across logouts and reboots (on Linux), and sets `restart_command` so `arc restart` works. Without `--enable` it only writes the units and never changes what is running.
+
+**On a Mac: the same command, with launchd instead of systemd.** `arc deploy dev --enable` writes one LaunchAgent per process into `~/Library/LaunchAgents` (named `arc-<project>-gateway.plist`, `arc-<project>-worker-mail-1.plist` and so on), loads them, and they start now and at every login. launchd restarts exactly the process that died, 3 seconds later. It sets `restart_command` to `<project>/.venv/bin/arc deploy restart --name arc-<project>`, because `launchctl` restarts one job per command and `arc deploy restart` does all of them, so `arc restart` and `arc build` work as on Linux. What differs:
+
+- **It starts when you log in, not at power-on.** A LaunchAgent belongs to a login session; starting before anyone logs in needs a root-owned LaunchDaemon, which `arc deploy` does not write. If the Mac should come back by itself after a reboot, turn on automatic login (System Settings, Users & Groups).
+- **Without `--enable`** the plists are written but disabled in launchd, so nothing starts at the next login. On a Mac there is no separate "start it now but not at login": pass `--enable` to start.
+- **No sandbox.** launchd has none of systemd's confinement, so `--sandbox` is ignored (the command says so).
+- **No crash-loop limit.** systemd gives up after 5 starts in 120 seconds and shows one `failed` unit. launchd keeps restarting a crashing process every 3 seconds, so watch `arc status` (it shows the restart count) and `logs/launchd-<process>.log`, where each process's output goes.
+- **`arc deploy prod` is Linux only** (system-wide systemd units, nginx, apt, certbot) and says so on a Mac. Run production on a Linux server.
 
 **Production: system-wide units plus nginx and HTTPS** — needs root:
 
@@ -426,7 +465,7 @@ database connections: 6 open now · PostgreSQL lets this application open 97, 10
 Everything matches.
 ```
 
-*Expected* is read from the unit files `arc deploy` wrote; *running* comes from systemd and from the process list `arc ps` shows. It flags a failed unit (with the command to recover it), a count that does not match, a leftover `arc run` running workers a second time, and a setting you changed but have not applied yet (*"settings give 4 web worker(s) but the units run 2 — run `arc deploy dev` to apply"*). It also checks the connection plan against PostgreSQL as it is *now*: a plan made for other worker counts, or one larger than a limit that was lowered since (*"the plan uses 32 connections but PostgreSQL now allows 20 — run `arc deploy dev` to re-plan"*). It is read-only, does not boot the kernel (it opens one short database connection to read the limits), and exits 1 when anything is wrong, so it also works as a monitoring check; `--json` gives the same thing for scripts. `arc ps` alone lists the processes; `arc doctor --deep` additionally compares the queues your plugins declare with the queues that have workers.
+*Expected* is read from the unit files `arc deploy` wrote; *running* comes from systemd (launchd on a Mac) and from the process list `arc ps` shows. On a Mac the first line reads `per-user LaunchAgents` instead of `per-user systemd units`. It flags a failed unit (with the command to recover it), a count that does not match, a leftover `arc run` running workers a second time, and a setting you changed but have not applied yet (*"settings give 4 web worker(s) but the units run 2 — run `arc deploy dev` to apply"*). It also checks the connection plan against PostgreSQL as it is *now*: a plan made for other worker counts, or one larger than a limit that was lowered since (*"the plan uses 32 connections but PostgreSQL now allows 20 — run `arc deploy dev` to re-plan"*). It is read-only, does not boot the kernel (it opens one short database connection to read the limits), and exits 1 when anything is wrong, so it also works as a monitoring check; `--json` gives the same thing for scripts. `arc ps` alone lists the processes; `arc doctor --deep` additionally compares the queues your plugins declare with the queues that have workers.
 
 **Running it.** For a production install drop `--user` and use `sudo` where needed:
 
@@ -437,7 +476,18 @@ journalctl --user -u arc-<project>-worker-mail-1 # its output
 systemctl --user reset-failed arc-<project>-worker-mail-1 && systemctl --user start arc-<project>-worker-mail-1
 ```
 
-An older install that used a single `arc run` unit is switched over by running the new command with `--enable` (it stops and disables the old unit, and leaves its file in place).
+On a Mac:
+
+```bash
+launchctl list | grep arc-                              # every process of every project: PID, last exit code, label
+launchctl print gui/$(id -u)/arc-<project>-gateway      # one process in detail
+tail -f logs/launchd-gateway.log                        # its output (also launchd-worker-mail-1.log, ...)
+arc restart                                             # all of them
+```
+
+To remove a deployment on a Mac: `launchctl bootout gui/$(id -u)/<label>` for each label, then delete its plist from `~/Library/LaunchAgents`.
+
+An older install that used a single `arc run` unit is switched over by running the new command with `--enable` (it stops and disables the old unit, and leaves its file in place). If a hand-started `arc run` is still going when you deploy, stop it first (`arc kill`): it holds port 8001 and the log collector, and the log writer unit cannot start beside it.
 
 **An office behind one address.** Three limits count per source address, and 300 people sharing one public address share each of them:
 
@@ -506,7 +556,7 @@ arc backup --keep 14             # afterwards delete all but the newest 14 backu
 arc backup --no-encrypt          # plain archives (a restore warns, and cannot tell if they were tampered with)
 ```
 
-It never overwrites a backup, refuses a short passphrase before it dumps anything, adds `backups/*` to `.gitignore`, and needs `pg_dump` on the machine (`apt install postgresql-client`), at the same major version as the server or newer: PostgreSQL's own tools refuse to dump a newer server (`aborting because of server version mismatch`), so after moving to a newer PostgreSQL install its client tools too (on Ubuntu 22.04 the distribution's `postgresql-client` is version 14; the PostgreSQL apt repository has the others).
+It never overwrites a backup, refuses a short passphrase before it dumps anything, adds `backups/*` to `.gitignore`, and needs `pg_dump` on the machine (`apt install postgresql-client`; macOS: `brew install postgresql@18` and the `PATH` line from step 1), at the same major version as the server or newer: PostgreSQL's own tools refuse to dump a newer server (`aborting because of server version mismatch`), so after moving to a newer PostgreSQL install its client tools too (on Ubuntu 22.04 the distribution's `postgresql-client` is version 14; the PostgreSQL apt repository has the others).
 
 **What protects what.** The archives are protected by the master key; `key.enc` is the master key protected by your passphrase. Keep `key.enc` and the passphrase somewhere other than the archives: anyone with both can read everything, and **lose both (or the key itself) and the backup cannot be opened**: there is no recovery. A plain (`--no-encrypt`) archive is protected by nothing: its checksums detect damage, not tampering.
 
@@ -515,6 +565,12 @@ It never overwrites a backup, refuses a short passphrase before it dumps anythin
 ```bash
 # /etc/cron.d/arc-backup  (the passphrase file: mode 600, owned by the project owner, outside the project)
 30 2 * * *  shop  cd /srv/shop && "$(command -v arc)" backup --passphrase-file /etc/arc/backup.pass --keep 14 && rsync -a backups/ backup-host:/srv/arc-backups/shop/
+```
+
+On a Mac there is no `/etc/cron.d` and no user column: add the same job with `crontab -e` as yourself *(not run)*. The first time, macOS may ask to let `cron` access your files (System Settings, Privacy & Security, Full Disk Access), and a Mac that is asleep at 02:30 skips the run, so pick an hour it is awake:
+
+```bash
+30 2 * * *  cd ~/shop && ~/shop/.venv/bin/arc backup --passphrase-file ~/.arc-backup.pass --keep 14 && rsync -a backups/ backup-host:/srv/arc-backups/shop/
 ```
 
 ### Restoring
@@ -598,6 +654,8 @@ Boot says so if the DSN is set and the package is missing (errors are still coun
 | The backup is still good | `arc restore <newest db file> --check` after each backup (reads and authenticates everything, changes nothing) | a backup that stopped being written or is damaged |
 | Trends and rates | Prometheus scraping `/metrics` (from this machine, or from an address in `deploy_metrics_allow`) | error rate, 5xx share, database pool saturation |
 
+On a Mac, use the same command in `crontab -e` without the user column. cron's mail needs a working local mail setup there, so you may prefer to run it from a LaunchAgent or a monitor of your own.
+
 ```bash
 # /etc/cron.d/arc-monitor: cron mails whatever a command prints, so print only on failure
 MAILTO=ops@example.com
@@ -629,16 +687,16 @@ groups:
 ## Troubleshooting
 
 **`permission denied to create extension "pgcrypto"`** during `arc pgdb migrate`
-The database is not owned by the role ARC connects as. Fix it with `sudo -u postgres psql -c 'ALTER DATABASE arc OWNER TO arc'`, or recreate it as in step 4.
+The database is not owned by the role ARC connects as. Fix it with `sudo -u postgres psql -c 'ALTER DATABASE arc OWNER TO arc'` (macOS: `psql postgres -c 'ALTER DATABASE arc OWNER TO arc'`), or recreate it as in step 4.
 
 **`pg_dump: error: aborting because of server version mismatch`** from `arc backup` or `arc pgdb backup`
-The backup tool is older than the server: PostgreSQL's own tools refuse to dump a newer server. Install `postgresql-client-<server major>` (on Ubuntu 22.04 from the PostgreSQL apt repository, see step 1). Both commands print this advice under the tool's own error line, and exit with code 1.
+The backup tool is older than the server: PostgreSQL's own tools refuse to dump a newer server. Install `postgresql-client-<server major>` (on Ubuntu 22.04 from the PostgreSQL apt repository, see step 1; on macOS `brew install postgresql@18`, and make sure its `bin` folder comes first on your `PATH`, since an older keg-only `postgresql@16` may be found first). Both commands print this advice under the tool's own error line, and exit with code 1.
 
 **`'pgdb_dsn' is not set`** (or `Warning: arc stubs failed to regenerate IDE stubs` while installing)
 You have not run `arc pgdb setup` yet. Harmless until you do. The same applies to `redix_url` and `arc redix setup`.
 
 **`password authentication failed for user "arc"`**, or `no pg_hba.conf entry`
-Connect to `127.0.0.1` rather than a socket, and check that `pg_hba.conf` allows password (`scram-sha-256` or `md5`) logins from `127.0.0.1/32`. Reload with `sudo systemctl reload postgresql`.
+Connect to `127.0.0.1` rather than a socket, and check that `pg_hba.conf` allows password (`scram-sha-256` or `md5`) logins from `127.0.0.1/32`. Reload with `sudo systemctl reload postgresql` (macOS: `brew services restart postgresql@18`; the file is in `$(brew --prefix)/var/postgresql@18/`).
 
 **`arc build` ends with `Not restarted: 'restart_command' isn't set`**
 Informational, and the exit code is 0. The build completed (look for `Backend build complete`); ARC just does not know how to restart your processes, so a running `arc run` is still on the old code until you restart it yourself. Run `arc deploy dev` once to set `restart_command`, or set it by hand to whatever restarts your processes. (A restart command you *did* configure that fails makes `arc build` exit non-zero. An explicit `arc restart` with nothing configured is still an error.)
@@ -657,6 +715,15 @@ A previous `arc run` is still alive. Run `arc kill` (add `--yes` in scripts) and
 
 **`502 Bad Gateway` from nginx**
 nginx is up but nothing is listening on the port it proxies to — `arc run` is not running. Start it (or `systemctl --user start` the unit) and check `arc doctor`.
+
+**`Bootstrap failed: 5: Input/output error`** from `arc deploy dev --enable` on a Mac
+launchd refused to load a plist. The usual causes: the service is still loaded from an earlier run (`launchctl bootout gui/$(id -u)/<label>`, then run the command again), you are in an SSH session with no graphical login (log in at the Mac itself, or use `arc run`), or the command was run with `sudo` (LaunchAgents belong to your own login, not root's). Run it as your own user.
+
+**`arc deploy dev` on a Mac: the log writer keeps restarting, its log says `A log collector is already running`**
+A hand-started `arc run` (or an earlier deployment) is still alive and owns the log collector and port 8001. Stop it (`arc kill`), then `arc restart`.
+
+**`brew install valkey` says `Cannot install valkey because conflicting formulae are installed`**
+Homebrew's `redis` is linked. `brew services stop redis && brew unlink redis`, then install again, or run `plugins/redix/deploy/install-valkey.sh --replace-redis`.
 
 **Port 8001 is already in use**
 `arc run --port 9000`. If you use `arc deploy prod`, pass the same `--port`.
@@ -677,7 +744,7 @@ A bare `uv sync` at the project root uninstalls every workspace member. Always u
 The scheduler keeps running and retries (every 1 s, backing off to every 10 s) until Redis answers, then takes the leader lock again; it does not exit, so systemd never marks it failed because of an outage. A second scheduler waits as a standby (`another scheduler is the leader — standing by`) and takes over when the first stops. Check `redis-cli ping`. If a scheduler that is leading can no longer confirm its lock (a renewal failed), it stops dispatching at once and says so (`no longer sure it is the leader`), then contends again — so two schedulers never fire the same cron job. Any other error that ends a scheduler is printed and exits with code 1.
 
 **`redix: FAILED to connect`**
-Check `redis-cli ping`, then re-run `arc redix setup`. If Redis has a password, enter it there.
+Check `redis-cli ping` (or `valkey-cli ping`), then re-run `arc redix setup`. If Redis has a password, enter it there.
 
 ---
 
@@ -696,6 +763,8 @@ Use `arc build` after you add a plugin dependency by hand or change the Admin UI
 ---
 
 ## Upgrading PostgreSQL from 14
+
+*This is the Debian and Ubuntu procedure.* On a Mac with Homebrew there is no in-place upgrade command: install the new `postgresql@N`, give it its own port, and move the data with `pg_dumpall` or `pg_dump -Fc` and `pg_restore` *(not run)*; take your own dumps first, as below.
 
 PostgreSQL 14's last release is 12 November 2026. This is the procedure that was run on the reference project's server (two databases, 528 MB), with Debian and Ubuntu's own `pg_upgradecluster`. It dumps the old cluster and restores it into a new one with the same port, locale and configuration, and leaves the old cluster on disk.
 

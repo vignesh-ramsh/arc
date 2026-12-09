@@ -32,7 +32,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import deploy, sizing
+from . import deploy, deploy_launchd, sizing
 from .runtime import find_project_root
 from .settings import SettingsManager
 
@@ -115,6 +115,7 @@ class Report:
     restarts_total: int
     problems: list[str] = field(default_factory=list)
     connections: Connections | None = None
+    manager: str = "systemd"  # "systemd" | "launchd" (not part of the JSON: `scope` and `mode` say the rest)
 
     @property
     def ok(self) -> bool:
@@ -242,7 +243,7 @@ def build_report(
             Row("log writer", 1, 1 if unit(logs).running and log_writer_answers else 0, unit(logs).restarts, "fixed")
         )
 
-    # --- things systemd says are wrong
+    # --- things the process manager says are wrong
     for u in deployment.units:
         st = unit(u)
         if st.active_state == "failed":
@@ -297,6 +298,7 @@ def build_report(
     return Report(
         base=deployment.base,
         scope=deployment.scope.name,
+        manager=deployment.scope.manager,
         mode=mode,
         target=deployment.target,
         target_active=target_state.active_state == "active",
@@ -313,8 +315,35 @@ def build_report(
 # --------------------------------------------------------------------------- #
 # the thin layer that gathers the facts
 # --------------------------------------------------------------------------- #
+def _read_launchd_states(names: list[str], target: str | None) -> dict[str, UnitState]:
+    """launchd's view of each LaunchAgent (`names` are plist file names). launchd has no `failed` and no
+    target: a service that is loaded but between crashes shows as `activating`, one that is not loaded as
+    `inactive`, and the target is `active` when every service is loaded."""
+    states: dict[str, UnitState] = {}
+    for name in names:
+        job = deploy_launchd.inspect(deploy_launchd.label_of(name))
+        if not job.loaded:
+            states[name] = UnitState(name, "inactive")
+        elif job.state == "running" and job.pid > 0:
+            states[name] = UnitState(name, "active", "running", max(job.runs - 1, 0), job.pid)
+        else:
+            result = f"exit code {job.last_exit}" if job.last_exit else ""
+            states[name] = UnitState(name, "activating", job.state or "waiting", max(job.runs - 1, 0), 0, result)
+    if target is not None:
+        everything_loaded = bool(states) and all(s.active_state != "inactive" for s in states.values())
+        states[target] = UnitState(target, "active" if everything_loaded else "inactive")
+    return states
+
+
 def read_unit_states(scope: deploy.Scope, names: list[str]) -> dict[str, UnitState] | None:
-    """systemd's view of each unit, or None if systemctl can't be asked."""
+    """The manager's view of each unit (systemd, or launchd on macOS), or None if it can't be asked."""
+    if scope.kind == "launchd":
+        units = [n for n in names if n.endswith(".plist")]
+        target = next((n for n in names if n.endswith(".target")), None)
+        try:
+            return _read_launchd_states(units, target)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
     try:
         result = subprocess.run(
             [
@@ -393,7 +422,8 @@ def _log_writer_answers(project_root: Any) -> bool:
 
 
 def render(report: Report) -> None:
-    scope_text = "per-user systemd units" if report.scope == "user" else "system-wide systemd units"
+    unit_kind = "LaunchAgents" if report.manager == "launchd" else f"{report.manager} units"
+    scope_text = f"per-user {unit_kind}" if report.scope == "user" else f"system-wide {unit_kind}"
     console.print(f"[bold]{report.base}[/bold] — {scope_text}, {report.mode} sizing")
     if report.restart_command:
         console.print(f"[dim]restart: {report.restart_command}[/dim]")
@@ -494,7 +524,7 @@ def status(
     )
     if states is None:
         report.problems.append(
-            f"could not ask systemd about the units (`{' '.join(chosen.scope.ctl)} show` failed), "
+            f"could not ask {chosen.scope.manager} about the units (`{' '.join(chosen.scope.ctl)}` failed), "
             f"so the 'running' numbers for unit-backed processes are unknown."
         )
     connections, connection_problems = gather_connections(

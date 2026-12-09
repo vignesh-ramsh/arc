@@ -46,13 +46,15 @@ import os
 import re
 import shutil
 import socket
+import shlex
 import subprocess
+import sys
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import sizing
+from . import deploy_launchd, sizing
 
 
 class DeployError(RuntimeError):
@@ -69,6 +71,22 @@ class Scope:
     ctl: tuple[str, ...]  # the systemctl invocation for this manager
     wanted_by: str  # what the target hangs off, so it starts on boot/login
     run_as: tuple[str, str] | None = None  # (user, group) for system units
+    #: Which process manager owns the units: "systemd" (Linux) or "launchd" (macOS, user scope only).
+    kind: str = "systemd"
+
+    @property
+    def manager(self) -> str:
+        return self.kind
+
+
+def launchd_scope() -> Scope:
+    """LaunchAgents in the user's own ~/Library: the macOS counterpart of `systemctl --user`."""
+    return Scope("user", Path.home() / "Library" / "LaunchAgents", ("launchctl",), "", kind="launchd")
+
+
+def dev_scope() -> Scope:
+    """Where `arc deploy dev` installs on THIS machine: launchd on macOS, systemd --user elsewhere."""
+    return launchd_scope() if sys.platform == "darwin" else user_scope()
 
 
 def user_scope() -> Scope:
@@ -247,17 +265,11 @@ def _unit_part(queue: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.]", "_", queue)
 
 
-def split_unit_texts(base: str, spec: SplitSpec, scope: Scope | None = None) -> dict[str, str]:
-    """{unit file name: text} for every unit of the deployment, including the
-    target that groups them. Pure."""
-    scope = scope or user_scope()
-    marker = MARKER.format(base=base)
-    run_as = f"User={scope.run_as[0]}\nGroup={scope.run_as[1]}\n" if scope.run_as else ""
+def _processes(spec: SplitSpec) -> list[tuple[str, str, str, str | None]]:
+    """(unit stem, description, command, process role) for every process of the deployment, whichever
+    process manager runs it. The role is what ARC_PROCESS_ROLE tells the process it is, so it can take its
+    share of the database connection budget; the log writer has no database connection and no role."""
     all_queues = ",".join(spec.queue_workers)
-
-    # (unit stem, description, command, process role). The role is what ARC_PROCESS_ROLE tells the
-    # process it is, so it can take its share of the database connection budget; the log writer
-    # has no database connection and no role.
     processes: list[tuple[str, str, str, str | None]] = [
         ("logs", "log writer", f"{spec.arc_bin} logs serve", None),
     ]
@@ -297,6 +309,16 @@ def split_unit_texts(base: str, spec: SplitSpec, scope: Scope | None = None) -> 
                 sizing.ROLE_LINEUP_SCHEDULER,
             )
         )
+    return processes
+
+
+def split_unit_texts(base: str, spec: SplitSpec, scope: Scope | None = None) -> dict[str, str]:
+    """{unit file name: text} for every unit of the deployment, including the
+    target that groups them. Pure."""
+    scope = scope or user_scope()
+    marker = MARKER.format(base=base)
+    run_as = f"User={scope.run_as[0]}\nGroup={scope.run_as[1]}\n" if scope.run_as else ""
+    processes = _processes(spec)
 
     texts: dict[str, str] = {}
     for stem, role, command, process_role in processes:
@@ -330,10 +352,37 @@ def split_unit_names(base: str, spec: SplitSpec, scope: Scope | None = None) -> 
     return list(split_unit_texts(base, spec, scope))
 
 
+def split_plist_texts(base: str, spec: SplitSpec) -> dict[str, str]:
+    """{plist file name: text} for every process of the deployment, as launchd LaunchAgents. Pure. The
+    same processes, commands and ARC_PROCESS_ROLE as the systemd units; no sandbox (launchd has none of
+    systemd's), and no target (see `Deployment.target`)."""
+    texts: dict[str, str] = {}
+    for stem, _role, command, process_role in _processes(spec):
+        label = f"{base}-{stem}"
+        env = {"ARC_LOG_SOCKET": str(spec.log_socket)}
+        if process_role:
+            env["ARC_PROCESS_ROLE"] = process_role
+        texts[deploy_launchd.plist_name(label)] = deploy_launchd.build_plist(
+            label=label,
+            base=base,
+            project_root=spec.project_root,
+            argv=[spec.arc_bin, *shlex.split(command[len(spec.arc_bin):])],
+            env=env,
+            log_path=spec.project_root / "logs" / f"launchd-{stem}.log",
+        )
+    return texts
+
+
 def _owned_units(scope: Scope, base: str) -> list[str]:
     """Every unit file in the unit directory carrying OUR marker for `base`."""
     if not scope.unit_dir.is_dir():
         return []
+    if scope.kind == "launchd":
+        return [
+            path.name
+            for path in sorted(scope.unit_dir.glob("*.plist"))
+            if (data := deploy_launchd.read_plist(path)) and data.get(deploy_launchd.KEY_BASE) == base
+        ]
     owned = []
     for path in sorted(scope.unit_dir.glob("*.service")):
         try:
@@ -384,7 +433,11 @@ def _parse_unit(name: str, text: str) -> DeployedUnit | None:
     match = _EXEC_RE.search(text)
     if not match:
         return None
-    cmd = match.group("cmd")
+    return _parse_command(name, match.group("cmd"))
+
+
+def _parse_command(name: str, cmd: str) -> DeployedUnit | None:
+    """The role of a process from its `arc ...` arguments (what follows the arc binary)."""
     if cmd == "logs serve":
         return DeployedUnit(name, "logs")
     if m := _GATEWAY_RE.match(cmd):
@@ -400,12 +453,27 @@ def read_deployments(project_root: Path, scopes: list[Scope] | None = None) -> l
     """Every deployment `arc deploy` has installed for THIS project, read from the unit
     files themselves: a unit is ours when its first line is our marker and its
     WorkingDirectory is the project. Empty when the project isn't deployed that way."""
-    scopes = scopes if scopes is not None else [user_scope(), system_scope("", "")]
+    scopes = scopes if scopes is not None else [dev_scope(), system_scope("", "")]
     found: list[Deployment] = []
     for scope in scopes:
         if not scope.unit_dir.is_dir():
             continue
         by_base: dict[str, list[DeployedUnit]] = {}
+        if scope.kind == "launchd":
+            for path in sorted(scope.unit_dir.glob("*.plist")):
+                data = deploy_launchd.read_plist(path)
+                if not data or data.get(deploy_launchd.KEY_ROOT) != str(project_root):
+                    continue
+                base = data.get(deploy_launchd.KEY_BASE)
+                args = deploy_launchd.arguments_of(data)
+                if not base or not args:
+                    continue
+                unit = _parse_command(path.name, args)
+                if unit is not None:
+                    by_base.setdefault(base, []).append(unit)
+            for base, units in by_base.items():
+                found.append(Deployment(base, scope, tuple(units), True))
+            continue
         for path in sorted(scope.unit_dir.glob("*.service")):
             try:
                 text = path.read_text(encoding="utf-8")
@@ -441,6 +509,8 @@ def install_split(*, base: str, spec: SplitSpec, scope: Scope, enable: bool) -> 
     this project (the old shape — same ports) is stopped and disabled first, units from
     an older, bigger deployment are stopped and removed, then the target is enabled and
     (re)started."""
+    if scope.kind == "launchd":
+        return _install_launchd(base=base, spec=spec, scope=scope, enable=enable)
     texts = split_unit_texts(base, spec, scope)
     scope.unit_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
@@ -467,6 +537,59 @@ def install_split(*, base: str, spec: SplitSpec, scope: Scope, enable: bool) -> 
         _ctl(scope, "enable", f"{base}.target")
         _ctl(scope, "restart", f"{base}.target")  # restart: picks up new unit content too
     return written
+
+
+def _install_launchd(*, base: str, spec: SplitSpec, scope: Scope, enable: bool) -> list[Path]:
+    """`install_split` for launchd. Without enable: write the plists and make sure launchd will not load
+    a NEW one at the next login; what is already enabled or running is never touched. With enable:
+    unload and delete plists of an older, bigger deployment, then enable, (re)load and so start every
+    process, which is also what starts them at every future login."""
+    texts = split_plist_texts(base, spec)
+    scope.unit_dir.mkdir(parents=True, exist_ok=True)
+    (spec.project_root / "logs").mkdir(parents=True, exist_ok=True)  # launchd will not create the log folder
+    stale = [u for u in _owned_units(scope, base) if u not in texts]
+    written: list[Path] = []
+    for name, text in texts.items():
+        path = scope.unit_dir / name
+        path.write_text(text, encoding="utf-8")
+        written.append(path)
+    labels = [deploy_launchd.label_of(n) for n in texts]
+    try:
+        if enable:
+            for name in stale:
+                deploy_launchd.stop(deploy_launchd.label_of(name))
+                (scope.unit_dir / name).unlink(missing_ok=True)
+            for name in texts:
+                deploy_launchd.start(deploy_launchd.label_of(name), scope.unit_dir / name)
+        else:
+            deploy_launchd.keep_off(labels)
+    except deploy_launchd.LaunchdError as exc:
+        raise DeployError(str(exc)) from exc
+    return written
+
+
+def restart_command(scope: Scope, *, base: str, arc_bin: str) -> str:
+    """The `restart_command` setting for a deployment on this scope: the manager's own command on Linux;
+    on macOS launchd cannot restart a group of jobs in one command (kickstart takes one), so it is
+    `arc deploy restart`, which does the whole project."""
+    if scope.kind == "launchd":
+        return f"{shlex.quote(arc_bin)} deploy restart --name {shlex.quote(base)}"
+    return f"{' '.join(scope.ctl)} restart {base}.target" if scope.run_as is None else f"sudo systemctl restart {base}.target"
+
+
+def restart_deployment(deployment: Deployment) -> list[str]:
+    """Restart every process of `deployment` through its own manager. Returns what was restarted."""
+    scope = deployment.scope
+    if scope.kind == "launchd":
+        labels = [deploy_launchd.label_of(u.name) for u in deployment.units]
+        try:
+            for label in labels:
+                deploy_launchd.restart(label)
+        except deploy_launchd.LaunchdError as exc:
+            raise DeployError(str(exc)) from exc
+        return labels
+    _ctl(scope, "restart", deployment.target)
+    return [deployment.target]
 
 
 def enable_linger(user: str) -> None:

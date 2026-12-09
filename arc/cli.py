@@ -1874,7 +1874,7 @@ def _install_units(
             f"/tmp, cannot gain privileges and is limited to the system calls and network types a service uses. "
             f"If something legitimate is blocked, run this again with --no-sandbox.[/dim]"
         )
-    else:
+    elif scope.kind != "launchd":  # launchd has no sandbox to turn off; deploy_dev says so
         console.print("[yellow]Not sandboxed (--no-sandbox): the processes can use everything the user can.[/yellow]")
     console.print(
         f"[dim]{mode} sizing"
@@ -1885,10 +1885,19 @@ def _install_units(
         f"database connection pool; running this command splits PostgreSQL's connection limit "
         f"between them (also after changing max_connections).[/dim]"
     )
+    if scope.kind == "launchd":
+        restart_note = (
+            "Each process restarts on its own (launchd waits 3s between starts and never gives up, so a "
+            "crash loop shows in `arc status` and `logs/launchd-*.log`). "
+        )
+    else:
+        restart_note = (
+            "Each process restarts on its own (3s) and stops trying after 5 starts in 120s, so a "
+            "crash loop shows up as one failed unit instead of spinning. "
+        )
     console.print(
-        "[dim]Each process restarts on its own (3s) and stops trying after 5 starts in 120s, so a "
-        "crash loop shows up as one failed unit instead of spinning. Adding a queue later means "
-        "running this command again, or nothing will consume it.[/dim]"
+        f"[dim]{restart_note}Adding a queue later means running this command again, or nothing will "
+        f"consume it.[/dim]"
     )
     SettingsManager(root / ".arc").set(
         RESTART_COMMAND_KEY, restart_command, updated_by=cli_actor(), operator=True
@@ -1909,8 +1918,10 @@ def deploy_dev(
         "--enable/--no-enable",
         help="Also `systemctl --user enable` (starts on every future boot/login), "
         "`loginctl enable-linger` (keeps it running across logout too — no root needed "
-        "for either), and (re)start it now. Default OFF: the units are written but stay "
-        "stopped and unmanaged — start them with `systemctl --user start <name>.target`.",
+        "for either), and (re)start it now. On macOS: load the LaunchAgents into launchd, "
+        "which starts them now and at every login. Default OFF: the units are written but stay "
+        "stopped and unmanaged — start them with `systemctl --user start <name>.target` "
+        "(macOS: pass --enable).",
     ),
     sandbox: bool = typer.Option(
         True,
@@ -1920,9 +1931,10 @@ def deploy_dev(
         "something legitimate is blocked.",
     ),
 ) -> None:
-    """Install systemd --user units, one per process (log writer, gateway, one worker per
-    queue, scheduler), grouped under <name>.target, and set `restart_command` so
-    `arc restart` works. Sized small: 2 web workers, 1 worker per queue, 1 scheduler.
+    """Install systemd --user units (macOS: launchd LaunchAgents), one per process (log writer,
+    gateway, one worker per queue, scheduler), grouped under <name>.target (macOS: by name), and
+    set `restart_command` so `arc restart` works. Sized small: 2 web workers, 1 worker per
+    queue, 1 scheduler.
     No root needed. Safe to re-run: it refreshes the units every time, and without
     --enable never changes what is enabled or running. An older single `arc run` unit for
     this project is stopped and disabled when you pass --enable.
@@ -1930,7 +1942,13 @@ def deploy_dev(
     This is the app process only — internal host:port, no public traffic.
     For that, use `arc deploy prod`."""
     root = find_project_root()
-    if shutil.which("systemctl") is None:
+    scope = deploy.dev_scope()
+    launchd = scope.kind == "launchd"
+    if launchd:
+        if shutil.which("launchctl") is None:
+            err_console.print("`launchctl` was not found on PATH — this macOS install looks incomplete.")
+            raise typer.Exit(code=1)
+    elif shutil.which("systemctl") is None:
         err_console.print(
             "`systemctl` was not found on PATH — this machine doesn't appear to use systemd."
         )
@@ -1939,6 +1957,7 @@ def deploy_dev(
     if not arc_bin:
         err_console.print("Could not locate the `arc` executable.")
         raise typer.Exit(code=1)
+    base_for_cmd = deploy.base_name(root, name=name)
 
     target = _install_units(
         root,
@@ -1946,12 +1965,31 @@ def deploy_dev(
         host,
         port,
         name,
-        scope=deploy.user_scope(),
+        scope=scope,
         mode="dev",
         enable=enable,
-        restart_command=f"systemctl --user restart {deploy.base_name(root, name=name)}.target",
-        sandbox=sandbox,
+        restart_command=deploy.restart_command(scope, base=base_for_cmd, arc_bin=arc_bin),
+        sandbox=sandbox and not launchd,
     )
+    if launchd:
+        if sandbox:
+            console.print("[dim]Not sandboxed: launchd has no equivalent of the systemd sandbox.[/dim]")
+        if enable:
+            console.print(
+                f"[bold green]{base_for_cmd} is enabled and running[/bold green] — every process is a "
+                f"LaunchAgent in {scope.unit_dir}: launchd restarts the one that dies and starts them all "
+                f"again at every login. Status: `arc status`. Restart: `arc restart`."
+            )
+            console.print(
+                "[dim]A LaunchAgent starts when you log in, not at power-on; turn on automatic login "
+                "(System Settings > Users & Groups) if this Mac should come back by itself after a reboot.[/dim]"
+            )
+        else:
+            console.print(
+                f"[yellow]{base_for_cmd} is installed but NOT enabled[/yellow] (launchd will not load it "
+                f"at login). Pass --enable to start it now and at every login."
+            )
+        return
     if enable:
         import getpass
 
@@ -1974,6 +2012,31 @@ def deploy_dev(
             f"`systemctl --user start {target}`, or pass --enable for the always-on posture. "
             f"Status of one process: `systemctl --user status {deploy.base_name(root, name=name)}-gateway`."
         )
+
+
+@deploy_app.command(name="restart")
+def deploy_restart(
+    name: str = typer.Option(
+        None, "--name", help="Deployment name (default: arc-<project-directory-name>)."
+    ),
+) -> None:
+    """Restart every process of this project's `arc deploy` deployment through its own manager
+    (launchd on macOS, systemd on Linux). This is what `restart_command` runs on macOS, where
+    launchd cannot restart a group of jobs in a single command."""
+    root = find_project_root()
+    base = deploy.base_name(root, name=name)
+    found = [d for d in deploy.read_deployments(root) if d.base == base]
+    if not found:
+        err_console.print(
+            f"No deployment named {base} for this project (run `arc deploy dev --enable` first)."
+        )
+        raise typer.Exit(code=1)
+    try:
+        restarted = deploy.restart_deployment(found[0])
+    except deploy.DeployError as exc:
+        err_console.print(str(exc))
+        raise typer.Exit(code=1)
+    console.print(f"[bold green]Restarted {len(restarted)} {'process' if len(restarted) == 1 else 'processes'} of {base}.[/bold green]")
 
 
 @deploy_app.command(name="prod")
@@ -2026,6 +2089,13 @@ def deploy_prod(
     gateway_workers N`, `lineup_workers_per_queue N`, `lineup_workers_<queue> N`, then
     re-run this."""
     root = find_project_root()
+    if sys.platform == "darwin":
+        err_console.print(
+            "`arc deploy prod` is Linux only: it installs system-wide systemd units and uses apt, nginx and "
+            "certbot. On a Mac use `arc deploy dev --enable` (LaunchAgents that start at login), or run "
+            "production on a Linux server."
+        )
+        raise typer.Exit(code=1)
     try:
         deploy.require_root()
     except deploy.DeployError as exc:

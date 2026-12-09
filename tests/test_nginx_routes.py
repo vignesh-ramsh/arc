@@ -409,6 +409,7 @@ class TestDeployProdUsesIt:
         nothing else (certbot, systemd) is reached. Records what was and was not done."""
         from arc.settings import SettingsManager
 
+        monkeypatch.setattr(cli.sys, "platform", "linux")  # `deploy prod` refuses on macOS
         monkeypatch.chdir(project)
         (project / ".arc" / "plugins.lock").write_text('[plugins.gateway]\ncapability = "gateway"\nversion = "0.1.0"\n')
         events: dict = {"installed": [], "nginx_site": None, "read": []}
