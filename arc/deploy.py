@@ -148,7 +148,7 @@ SERVICE_TEMPLATE = """{marker}
 [Unit]
 Description=ARC {role} ({project_name})
 PartOf={base}.target
-After=network.target redis-server.service postgresql.service{logs_after}
+After=network.target valkey.service redis-server.service postgresql.service{logs_after}
 {logs_wants}StartLimitIntervalSec=120
 StartLimitBurst=5
 
