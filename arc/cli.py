@@ -454,7 +454,13 @@ def install(
 _PLUGIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
-def _plugin_template_files(name: str) -> dict[str, str]:
+def _toml_text(value: str) -> str:
+    """`value` as a TOML basic string, quotes included."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _plugin_template_files(name: str, title: str | None = None, description: str = "") -> dict[str, str]:
     """Every file `arc new-plugin` writes, keyed by path relative to
     plugins/<name>/. schemas/patches/routines/hooks/api/tasks/events.py sit
     directly at that level, siblings of the <name>/ package dir (and of
@@ -489,6 +495,8 @@ def _plugin_template_files(name: str) -> dict[str, str]:
         "plugin.toml": (
             "[plugin]\n"
             f'name = "{name}"\n'
+            f"title = {_toml_text(title or registry.default_title(name))}\n"
+            f"description = {_toml_text(description)}\n"
             'version = "0.1.0"\n'
             f'capability = "{name}"\n'
             'requires = ["pgdb", "relay"]\n'
@@ -732,6 +740,17 @@ def new_plugin(
     name: str = typer.Argument(
         ..., help="Plugin name — becomes plugins/<name>/ and its capability name."
     ),
+    title: str = typer.Option(
+        None,
+        "--title",
+        help=f"What people see instead of the name, at most {registry.TITLE_MAX_LENGTH} characters. "
+        "Asked for when left out; empty keeps the one made from the name (payroll_management -> Payroll Management).",
+    ),
+    description: str = typer.Option(
+        None,
+        "--description",
+        help="One line about what the plugin is for, shown under the title. Asked for when left out; empty is fine.",
+    ),
 ) -> None:
     """Scaffolds a new plugin directory: plugin.toml, pyproject.toml, and
     the standard schemas/patches/routines/hooks/api/tasks/ui layout (docs/arc.MD
@@ -756,7 +775,22 @@ def new_plugin(
         err_console.print(f"plugins/{name} already exists.")
         raise typer.Exit(code=1)
 
-    for rel_path, content in _plugin_template_files(name).items():
+    if title is None:
+        suggested = registry.default_title(name)
+        while True:
+            title = typer.prompt("Title (shown instead of the name)", default=suggested).strip()
+            if len(title) <= registry.TITLE_MAX_LENGTH:
+                break
+            err_console.print(f"A title is at most {registry.TITLE_MAX_LENGTH} characters (that one is {len(title)}).")
+    elif len(title.strip()) > registry.TITLE_MAX_LENGTH:
+        err_console.print(f"A title is at most {registry.TITLE_MAX_LENGTH} characters (that one is {len(title.strip())}).")
+        raise typer.Exit(code=1)
+    if description is None:
+        description = typer.prompt("Description (one line, may be empty)", default="", show_default=False)
+    title = registry.clean_title(title, name)
+    description = registry.clean_description(description)
+
+    for rel_path, content in _plugin_template_files(name, title, description).items():
         full_path = target / rel_path
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_text(content)

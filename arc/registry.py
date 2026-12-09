@@ -105,6 +105,37 @@ def version_satisfies(version: str, specifier: str) -> bool:
     return spec_set.contains(parsed_version, prereleases=True)
 
 
+#: The longest title a plugin may have: it is shown on cards and in a sidebar, so it has to stay short.
+TITLE_MAX_LENGTH = 20
+
+
+def default_title(name: str) -> str:
+    """A readable title made from a plugin's name: `_` and `-` become spaces, and each word has only its first
+    letter capital (`payroll_management` -> `Payroll Management`). Cut to the title limit at a whole word (one
+    word longer than the limit is cut inside it)."""
+    words = [word.capitalize() for word in re.split(r"[_\-\s]+", name) if word]
+    title = ""
+    for word in words:  # whole words only: "Payroll Management Sys" is worse than "Payroll Management"
+        candidate = f"{title} {word}" if title else word
+        if len(candidate) > TITLE_MAX_LENGTH:
+            break
+        title = candidate
+    return title or (words[0][:TITLE_MAX_LENGTH] if words else "")
+
+
+def clean_title(value: object, name: str) -> str:
+    """The title to show: what `plugin.toml` says on one line and cut to the title limit, or the one made from the
+    plugin's name when it says nothing."""
+    text = " ".join(str(value or "").split())
+    text = "".join(ch for ch in text if ch.isprintable())[:TITLE_MAX_LENGTH].rstrip()
+    return text or default_title(name)
+
+
+def clean_description(value: object) -> str:
+    """The description on one line (no length limit: whatever shows it cuts it to fit)."""
+    return " ".join(str(value or "").split())
+
+
 @dataclass
 class PluginManifest:
     name: str
@@ -113,6 +144,9 @@ class PluginManifest:
     requires: list[str] = field(default_factory=list)
     optional_requires: list[str] = field(default_factory=list)
     source_dir: Path | None = None
+    #: What people see instead of the plugin's name; `plugin.toml`'s `title`, or one made from the name.
+    title: str = ""
+    description: str = ""
 
 
 def _read_manifest(plugin_toml: Path) -> PluginManifest:
@@ -132,6 +166,8 @@ def _read_manifest(plugin_toml: Path) -> PluginManifest:
         requires=list(plugin_section.get("requires", [])),
         optional_requires=list(plugin_section.get("optional_requires", [])),
         source_dir=plugin_toml.parent,
+        title=clean_title(plugin_section.get("title"), name),
+        description=clean_description(plugin_section.get("description")),
     )
 
 

@@ -72,11 +72,23 @@ Every plugin repo has, at its root:
 # plugin.toml — ARC-specific metadata only
 [plugin]
 name = "pgdb"
+title = "PgDB"               # optional: what people see instead of the name (at most 20 characters)
+description = "The PostgreSQL connection pool and schema engine."   # optional: one line, shown under the title
 version = "0.1.0"
 capability = "pgdb"          # exported as arc.<capability> at boot
 requires = []
 optional_requires = ["redix"]
 ```
+
+`title` and `description` are optional and only ever shown to people (the admin
+console's Health page). Without a title, ARC makes one from the name: `_` and `-` become
+spaces and each word starts with a capital, so `payroll_management` is shown as
+`Payroll Management`. A title is cut to 20 characters (a default one at a whole word).
+`arc new-plugin <name>` asks for both (`--title` and `--description` skip the questions).
+
+A plugin may also keep a logo in its root folder: `<name>.svg`, `.png`, `.jpg`, `.jpeg` or `.webp`
+(for example `filer.png`), or `logo.<same>` when there is none by that name. The Health page shows it
+on the plugin's card. It must be a plain file (not a link) of at most 256 KB.
 
 ```toml
 # pyproject.toml — standard Python packaging; real dependencies live HERE
