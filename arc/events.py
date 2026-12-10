@@ -173,6 +173,91 @@ def subscriptions() -> dict[str, list[str]]:
 
 
 # ---------------------------------------------------------------------- #
+# Declarations — what a plugin SAYS it emits. emit() accepts any name and
+# nothing else records that a name exists, so without this the only events
+# anyone can list are the ones somebody subscribed to. A declaration is
+# documentation the code carries: the name, which plugin emits it, what it
+# is for and the payload fields. It changes nothing at emit time (an
+# undeclared event is still delivered); `arc events` shows it, and lists a
+# subscribed-to name nobody declared as "undeclared".
+# ---------------------------------------------------------------------- #
+_declarations: "weakref.WeakKeyDictionary[Kernel, dict[str, dict[str, Any]]]" = weakref.WeakKeyDictionary()
+
+#: Events the kernel itself emits, declared without a plugin's register().
+_BUILT_IN: dict[str, dict[str, Any]] = {
+    RELOAD_EVENT: {
+        "plugin": "kernel",
+        "doc": "Reconcile your reloadable state with its source of truth. Sent in every process that runs the "
+        "process bridge (gateway, lineup) on SIGUSR1 (`arc reload`) and when a capability's reload stamp changes "
+        "(for example after any `arc pgdb migrate`).",
+        "payload": ("reason",),
+    }
+}
+
+
+def declare(name: str, *, doc: str, payload: tuple[str, ...] | list[str] = ()) -> None:
+    """Say that the plugin whose register(kernel) is running emits `name`: `doc` is what it means and when it
+    fires, `payload` the keyword arguments every handler receives. Declaring the same name again from the same
+    plugin replaces the declaration; a name another plugin already declared raises EventsError."""
+    if not name or not doc.strip():
+        raise EventsError("arc.events.declare() needs an event name and a doc line.")
+    kernel = _state.get_kernel()
+    if kernel is None:
+        raise EventsError("arc.events.declare() requires arc.boot() first.")
+    plugin = kernel.current_plugin() or "<direct>"
+    registry = _declarations.setdefault(kernel, {})
+    existing = registry.get(name) or _BUILT_IN.get(name)
+    if existing and existing["plugin"] != plugin:
+        raise EventsError(f"event '{name}' is already declared by '{existing['plugin']}'; '{plugin}' cannot declare it too.")
+    registry[name] = {"plugin": plugin, "doc": doc.strip(), "payload": tuple(payload)}
+
+
+def declared() -> dict[str, dict[str, Any]]:
+    """{event name: {"plugin", "doc", "payload"}} for every declared event, the kernel's own included."""
+    kernel = _state.get_kernel()
+    if kernel is None:
+        raise EventsError("arc.events requires arc.boot() first — there is no active kernel.")
+    return {**_BUILT_IN, **_declarations.get(kernel, {})}
+
+
+def catalog() -> list[dict[str, Any]]:
+    """Every event the system knows, for `arc events`: one row per name that is declared OR has a subscriber,
+    [{name, declared, plugin, doc, payload, subscribers: [{plugin, handler}]}] sorted by name. `plugin` is the
+    emitter (None for an undeclared name: nobody said who emits it). Introspection only."""
+    names = declared()
+    subscribed = _registry()
+    rows = []
+    for name in sorted({*names, *subscribed}):
+        info = names.get(name)
+        rows.append(
+            {
+                "name": name,
+                "declared": info is not None,
+                "plugin": info["plugin"] if info else None,
+                "doc": info["doc"] if info else None,
+                "payload": list(info["payload"]) if info else [],
+                "subscribers": [
+                    {"plugin": plugin, "handler": getattr(handler, "__name__", repr(handler))}
+                    for plugin, handler in subscribed.get(name, ())
+                ],
+            }
+        )
+    return rows
+
+
+def pushed_signals() -> dict[str, Any]:
+    """What pushes events into a long-running process besides code calling emit(): the OS signal the process
+    bridge listens on (None where signals are unavailable), the event it turns into, and the capabilities whose
+    `reload_stamp()` the bridge polls (a change in any of them also fires that event)."""
+    return {
+        "signal": getattr(BRIDGE_SIGNAL, "name", None),
+        "event": RELOAD_EVENT,
+        "sent_by": "arc reload",
+        "stamps": sorted(_stamp_capabilities()),
+    }
+
+
+# ---------------------------------------------------------------------- #
 # File loader — the on()/emit() counterpart of relay.register_hooks()/
 # register_api() and pgdb.register_model()/register_patches(): every one
 # of those takes an arbitrary Path, no-ops if it doesn't exist, and loads

@@ -13,10 +13,11 @@ The `arc` command. Subcommands implemented here:
     arc settings set <key> <value> [--secret]
     arc settings delete <key>
     arc settings access-log [--key K] [--limit N]
-    arc plugin enable <name>
-    arc plugin disable <name>
+    arc plugin enable <name> [<name> ...]
+    arc plugin disable <name> [<name> ...] [--wipe]
     arc plugin list
     arc doctor [--json]
+    arc events [--kind hooks|events] [--table T] [--plugin P] [--json]
     arc stubs
     arc perform <target> [--args '[...]'] [--kwargs '{...}']
     arc console
@@ -53,6 +54,7 @@ from . import deploy, permissions, registry, sizing, store, update as update_mod
 from .backupcmd import backup_command as _backup_command, restore_command as _restore_command
 from .deploy_settings import GATEWAY_WORKERS_KEY, LINEUP_QUEUES_KEY, LINEUP_WORKERS_KEY, RESTART_COMMAND_KEY
 from .doctor import doctor as _doctor_command
+from .eventscmd import events as _events_command
 from .errorscmd import errors_command as _errors_command
 from .healthcmd import health as _health_command
 from .masterkeycmd import app as _master_key_app, choose_master_key
@@ -80,6 +82,7 @@ app.add_typer(plugin_app, name="plugin")
 app.add_typer(deploy_app, name="deploy")
 app.add_typer(disable_app, name="disable")
 app.command(name="doctor")(_doctor_command)
+app.command(name="events")(_events_command)
 app.command(name="errors")(_errors_command)
 app.command(name="health")(_health_command)
 app.command(name="status")(_status_command)
@@ -3157,29 +3160,64 @@ def settings_access_log(
 # --------------------------------------------------------------------------- #
 # arc plugin enable / disable / list
 # --------------------------------------------------------------------------- #
+def _plugins_not_in_lock(lock_doc, names: list[str]) -> list[str]:
+    known = lock_doc.get("plugins", {})
+    return [name for name in names if name not in known]
+
+
+def _refuse_unknown_plugins(lock_doc, names: list[str]) -> None:
+    """Exit 1 naming every plugin that is not in plugins.lock. Checked before anything is changed, so a typo in
+    the third name does not leave the first two switched."""
+    unknown = _plugins_not_in_lock(lock_doc, names)
+    if not unknown:
+        return
+    known = list(lock_doc.get("plugins", {}).keys())
+    shown = ", ".join(f"'{name}'" for name in unknown)
+    err_console.print(
+        f"{'Plugin' if len(unknown) == 1 else 'Plugins'} {shown} "
+        f"{'is' if len(unknown) == 1 else 'are'} not in plugins.lock. "
+        f"Run `arc build` first. Known plugins: {known or 'none'}. Nothing was changed."
+    )
+    raise typer.Exit(code=1)
+
+
 @plugin_app.command("enable")
-def plugin_enable(name: str) -> None:
-    """Enable a plugin. arc.boot() will call its register() and attach its namespace."""
+def plugin_enable(
+    names: list[str] = typer.Argument(
+        ..., metavar="PLUGIN", help="One or more plugin names, e.g. `arc plugin enable hrms finance`."
+    ),
+) -> None:
+    """Enable one or more plugins. arc.boot() will call each one's register() and attach its namespace.
+
+    Every name is checked first: if any is not in plugins.lock nothing is changed. A plugin that was disabled with
+    --wipe has no tables any more; run `arc pgdb plan` and `arc pgdb migrate` to create them again."""
+    names = list(dict.fromkeys(names))
     root = find_project_root()
     lock_path = root / ".arc" / "plugins.lock"
     lock_doc = registry.load_lock(lock_path)
-    try:
+    _refuse_unknown_plugins(lock_doc, names)
+
+    already = [name for name in names if lock_doc["plugins"][name].get("enabled", True)]
+    for name in names:
         registry.set_enabled(lock_doc, name, True)
-    except registry.RegistryError as exc:
-        err_console.print(str(exc))
-        raise typer.Exit(code=1)
     registry.save_lock(lock_path, lock_doc)
-    console.print(f"[green]Enabled plugin '{name}'.[/green]")
+    for name in names:
+        if name in already:
+            console.print(f"[dim]Plugin '{name}' was already enabled.[/dim]")
+        else:
+            console.print(f"[green]Enabled plugin '{name}'.[/green]")
     _regenerate_stubs_best_effort(root)
 
 
 @plugin_app.command("disable")
 def plugin_disable(
-    name: str,
+    names: list[str] = typer.Argument(
+        ..., metavar="PLUGIN", help="One or more plugin names, e.g. `arc plugin disable hrms finance`."
+    ),
     wipe: bool = typer.Option(
         False,
         "--wipe",
-        help="Also DROP every table this plugin owns from the database. Irreversible.",
+        help="Also DROP every table each of these plugins owns from the database. Irreversible.",
     ),
     force: bool = typer.Option(
         False,
@@ -3191,30 +3229,42 @@ def plugin_disable(
         False, "--yes", help="Skip the drop confirmation prompt (--wipe only)."
     ),
 ) -> None:
-    """Disable a plugin. It is fully unregistered — arc.boot() skips it entirely,
+    """Disable one or more plugins. Each is fully unregistered — arc.boot() skips it entirely,
     and its capability namespace (arc.<name>) will not exist at runtime.
 
-    --wipe additionally DROPs every table this plugin owns — a real DROP
+    --wipe additionally DROPs every table EACH named plugin owns — a real DROP
     TABLE, not the recoverable soft-delete `arc pgdb clear` uses (a
-    dropped table has no _trash entry, only a dropped ROW does). Two
-    real risks, handled two different ways: if another still-enabled
-    plugin has PATCHED extra fields onto one of these tables, that's
-    checked directly (Postgres has no concept of "which plugin owns this
-    column") and refused unless --force. If another plugin's table has a
-    live REFERENCE pointing at one of these, Postgres's own FK constraint
-    refuses the plain DROP TABLE on its own — --force retries with
-    CASCADE in that case. Either way, --force means real, additional data
-    loss beyond this plugin's own tables — read the preview before
-    confirming."""
+    dropped table has no _trash entry, only a dropped ROW does). The plugins
+    are wiped together: one list of every table that will go, one
+    confirmation, and tables that reference each other across the named
+    plugins are dropped in the right order. A plugin that is already
+    disabled cannot be wiped (its tables are no longer known to ARC): enable
+    it first. Two real risks, handled two different ways: if a plugin
+    that is NOT being disabled has PATCHED extra fields onto one of these
+    tables, that's checked directly (Postgres has no concept of "which
+    plugin owns this column") and refused unless --force. If another
+    plugin's table has a live REFERENCE pointing at one of these, Postgres's
+    own FK constraint refuses the plain DROP TABLE on its own — --force
+    retries with CASCADE in that case. Either way, --force means real,
+    additional data loss beyond these plugins' own tables — read the
+    preview before confirming. Nothing is disabled unless the wipe finished."""
+    names = list(dict.fromkeys(names))
     root = find_project_root()
     lock_path = root / ".arc" / "plugins.lock"
     lock_doc = registry.load_lock(lock_path)
-
-    if name not in lock_doc.get("plugins", {}):
-        err_console.print(f"Plugin '{name}' is not in plugins.lock. Run `arc build` first.")
-        raise typer.Exit(code=1)
+    _refuse_unknown_plugins(lock_doc, names)
 
     if wipe:
+        disabled = [name for name in names if not lock_doc["plugins"][name].get("enabled", True)]
+        if disabled:
+            shown = ", ".join(f"'{name}'" for name in disabled)
+            err_console.print(
+                f"Cannot --wipe {shown}: already disabled, so ARC no longer knows which tables "
+                f"{'it owns' if len(disabled) == 1 else 'they own'}. Run `arc plugin enable "
+                f"{' '.join(disabled)}` first, then disable with --wipe. Nothing was changed."
+            )
+            raise typer.Exit(code=1)
+
         import arc
 
         with warnings.catch_warnings():
@@ -3228,16 +3278,22 @@ def plugin_disable(
         async def _run() -> bool:
             await arc.pgdb.open()
             try:
-                plan = await arc.pgdb.wipe_plugin_tables(name, force=force, dry_run=True)
-                all_tables = plan["tables"] + ([plan["audit_table"]] if plan["audit_table"] else [])
+                plan = await arc.pgdb.wipe_plugins_tables(names, force=force, dry_run=True)
+                all_tables = plan["tables"] + plan["audit_tables"]
+                shown = ", ".join(f"'{name}'" for name in names)
                 if not all_tables:
-                    console.print(f"[dim]'{name}' owns no tables — nothing to wipe.[/dim]")
+                    console.print(f"[dim]{shown} own no tables — nothing to wipe.[/dim]")
                     return True
+                owner_of = {schema.table: schema.plugin for schema in arc.pgdb.schemas()}
                 console.print(
-                    f"[bold red]About to PERMANENTLY DROP {len(all_tables)} table(s):[/bold red]"
+                    f"[bold red]About to PERMANENTLY DROP {len(all_tables)} table(s) "
+                    f"of {shown}:[/bold red]"
                 )
-                for t in all_tables:
-                    console.print(f"  {t} ({plan['row_counts'].get(t, 0)} row(s))")
+                for table in all_tables:
+                    owner = owner_of.get(table) or table.removeprefix("_audit_")
+                    console.print(
+                        f"  {table} ({plan['row_counts'].get(table, 0)} row(s)) — {owner}"
+                    )
                 console.print(
                     "[bold red]These tables are dropped for good: nothing is copied to _trash, "
                     "so the data CANNOT be recovered afterwards.[/bold red] Take a backup first "
@@ -3247,9 +3303,9 @@ def plugin_disable(
                     "This cannot be undone. Have you taken a backup, and do you want to proceed?",
                     default=False,
                 ):
-                    console.print("[dim]Aborted — nothing dropped, plugin not disabled.[/dim]")
+                    console.print("[dim]Aborted — nothing dropped, no plugin disabled.[/dim]")
                     return False
-                await arc.pgdb.wipe_plugin_tables(name, force=force, dry_run=False)
+                await arc.pgdb.wipe_plugins_tables(names, force=force, dry_run=False)
                 console.print(f"[green]Dropped {len(all_tables)} table(s).[/green]")
                 return True
             finally:
@@ -3263,15 +3319,17 @@ def plugin_disable(
         if not proceed:
             raise typer.Exit(code=1)
 
-    try:
+    already = [name for name in names if not lock_doc["plugins"][name].get("enabled", True)]
+    for name in names:
         registry.set_enabled(lock_doc, name, False)
-    except registry.RegistryError as exc:
-        err_console.print(str(exc))
-        raise typer.Exit(code=1)
     registry.save_lock(lock_path, lock_doc)
-    console.print(
-        f"[yellow]Disabled plugin '{name}'. It will not be loaded by arc.boot().[/yellow]"
-    )
+    for name in names:
+        if name in already:
+            console.print(f"[dim]Plugin '{name}' was already disabled.[/dim]")
+        else:
+            console.print(
+                f"[yellow]Disabled plugin '{name}'. It will not be loaded by arc.boot().[/yellow]"
+            )
     _regenerate_stubs_best_effort(root)
 
 
