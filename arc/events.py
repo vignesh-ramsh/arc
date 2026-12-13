@@ -54,6 +54,17 @@ Two deliberately separate things live here, per the proposal:
        — only whether it changed. The first poll records a baseline
        without emitting (boot already read fresh state).
 
+   It also keeps the settings in memory (arc.settings, "How a value is
+   read"): installing loads every setting and secret once, and a separate
+   watcher (_settings_loop) checks the settings store every half second
+   and sends `system.settings_changed` (keys=[...]) when something
+   changed, in any process. No signal is involved: the store keeps a
+   change counter, and reading it costs about a microsecond, so the
+   watcher can look on every tick and never miss a change. That is the
+   same half-second latency a SIGUSR1 gets (the flag it sets is only
+   looked at on a tick). It is not `system.reload`, which makes pgdb
+   re-parse every schema file.
+
    Installing also registers this process in `.arc/runtime/processes/`
    (pid + role), which is what `arc ps` lists and `arc reload` signals —
    only registered processes ever receive SIGUSR1 from `arc reload`, so a
@@ -88,6 +99,8 @@ from .kernel import Kernel, KernelError
 _logger = logging.getLogger("arc.events")
 
 RELOAD_EVENT = "system.reload"
+#: Sent when settings or secrets change, from any process. See _settings_loop.
+SETTINGS_CHANGED_EVENT = "system.settings_changed"
 #: The one OS signal the bridge claims. SIGUSR1/SIGUSR2 are the POSIX
 #: application-defined signals; SIGHUP is deliberately avoided (Granian's
 #: own master already claims it for its --reload feature).
@@ -191,7 +204,15 @@ _BUILT_IN: dict[str, dict[str, Any]] = {
         "process bridge (gateway, lineup) on SIGUSR1 (`arc reload`) and when a capability's reload stamp changes "
         "(for example after any `arc pgdb migrate`).",
         "payload": ("reason",),
-    }
+    },
+    SETTINGS_CHANGED_EVENT: {
+        "plugin": "kernel",
+        "doc": "Settings or secrets were changed, from any process (`arc settings set`, the admin console, code). Sent "
+        "in every process that runs the process bridge (gateway, lineup), within about half a second; `keys` names "
+        "the keys whose value changed, never the values. When it is sent, arc.settings.get already returns the new "
+        "values: subscribe only to rebuild something made from a setting.",
+        "payload": ("keys",),
+    },
 }
 
 
@@ -434,20 +455,22 @@ def _process_matches(pid: int, recorded_start_time: int | None) -> bool:
     return current is None or current == recorded_start_time
 
 
-def register_process(project_root: Path, *, role: str) -> Path:
+def register_process(project_root: Path, *, role: str, settings_at_start: dict[str, str] | None = None) -> Path:
+    """`settings_at_start`: a fingerprint of each `restart` value this process started with
+    (SettingsManager.boot_fingerprints), never the value: arc.settings.waiting_for_restart() compares them with
+    the store to say which saved settings this process does not use yet."""
     directory = _processes_dir(project_root)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{os.getpid()}.json"
-    path.write_text(
-        json.dumps(
-            {
-                "pid": os.getpid(),
-                "role": role,
-                "started_at": time.time(),
-                "start_time": _pid_start_time(os.getpid()),
-            }
-        )
-    )
+    entry: dict[str, Any] = {
+        "pid": os.getpid(),
+        "role": role,
+        "started_at": time.time(),
+        "start_time": _pid_start_time(os.getpid()),
+    }
+    if settings_at_start is not None:
+        entry["settings_at_start"] = settings_at_start
+    path.write_text(json.dumps(entry))
     return path
 
 
@@ -553,10 +576,99 @@ def release_run_lock(project_root: Path) -> None:
 # ---------------------------------------------------------------------- #
 _SIGNAL_TICK_SECONDS = 0.5  # how often the watcher notices a pending SIGUSR1
 
+_SETTINGS_TICK_SECONDS = 0.5  # how often the settings watcher checks the store for a change
+
 _bridge_task: asyncio.Task | None = None
+_settings_task: asyncio.Task | None = None
 _bridge_signal_flag = threading.Event()
 _bridge_signal_installed = False
 _bridge_pidfile: Path | None = None
+_bridge_role: str | None = None  # what this process registered as (re-registered on a re-boot)
+
+
+_dispatching: set[asyncio.Task] = set()  # events the watcher is delivering: kept so they are not collected
+
+
+async def _settings_loop() -> None:
+    """Keep this process's in-memory settings current (arc.settings, "How a value is read"), and receive
+    broadcasts (broadcast()). Every half second it asks the store whether anything changed, which costs about a
+    microsecond and never touches the database. On a settings change the manager loads everything again and this
+    sends SETTINGS_CHANGED_EVENT with the changed keys; each broadcast received is sent as its own event.
+
+    Its own task, not a step of _bridge_loop: that loop awaits every capability's reload_stamp(), and pgdb's is a
+    database query, which waits as long as the database does when it is frozen. A setting changed then (turning on
+    maintenance mode during a database outage, say) must still be in use within half a second. For the same reason
+    the events are delivered in tasks of their own: a handler that waits does not hold up the next look."""
+    while True:
+        await asyncio.sleep(_SETTINGS_TICK_SECONDS)
+        try:
+            kernel = _state.get_kernel()
+            manager = getattr(kernel, "settings", None) if kernel is not None else None
+            if manager is None:
+                continue
+            if not manager.serving_from_memory:  # a re-boot under the bridge made a new manager
+                manager.serve_from_memory()
+                _register_again(kernel)  # with the values this boot holds
+                continue
+            changed = manager.refresh()
+            if changed:
+                _logger.info("settings changed: %s", ", ".join(changed), extra={"keys": changed})
+                _dispatch(SETTINGS_CHANGED_EVENT, keys=changed)
+            saved = manager.saved_for_restart()
+            if saved:
+                _logger.info(
+                    "settings saved that apply after a restart (this process keeps the values it started with): %s",
+                    ", ".join(saved), extra={"keys": saved},
+                )
+            for name in manager.broadcasts_received():
+                _logger.debug("broadcast received: %s", name)
+                _dispatch(name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - the watcher must outlive any one failure; the next tick tries again
+            _logger.exception("the settings watcher failed this tick; trying again in %ss", _SETTINGS_TICK_SECONDS)
+
+
+def _settings_at_start(kernel: Any) -> dict[str, str] | None:
+    manager = getattr(kernel, "settings", None)
+    if manager is None or not manager.serving_from_memory:
+        return None
+    return manager.boot_fingerprints()
+
+
+def _register_again(kernel: Any) -> None:
+    if _bridge_pidfile is not None and kernel.project_root is not None and _bridge_role is not None:
+        register_process(kernel.project_root, role=_bridge_role, settings_at_start=_settings_at_start(kernel))
+
+
+def _dispatch(name: str, **payload: Any) -> None:
+    async def deliver() -> None:
+        try:
+            await emit(name, **payload)
+        except EventsError:
+            pass  # no kernel right now (mid re-boot)
+
+    task = asyncio.get_running_loop().create_task(deliver())
+    _dispatching.add(task)
+    task.add_done_callback(_dispatching.discard)
+
+
+def broadcast(name: str) -> None:
+    """Send event `name`, with no payload, to every process on this server that runs the process bridge (every
+    gateway and lineup worker), this one included, within about half a second. Callable from any process,
+    the CLI too (a process without the bridge sends but does not receive).
+
+    For "this changed, read it again" news, which is what a plugin's copy of a table needs after a write
+    (arc.inmemory.InMemoryCopy). It is not a queue: two sends between two looks arrive as one, and nothing carries
+    a payload, so the receiver reads the source of truth again rather than trusting the message. Only this
+    server's processes hear it (it travels through this server's settings store). Raises EventsError before
+    arc.boot()."""
+    if not name or name.startswith("system."):
+        raise ValueError(f"broadcast({name!r}): give a namespaced event name; `system.` is the kernel's")
+    kernel = _state.get_kernel()
+    if kernel is None or kernel.settings is None:
+        raise EventsError("arc.events.broadcast() requires arc.boot() first.")
+    kernel.settings.broadcast(name)
 
 
 def _stamp_capabilities() -> dict[str, Any]:
@@ -648,37 +760,58 @@ def install_process_bridge(*, role: str, poll_interval: float = 3.0) -> None:
     and start the reload-stamp watcher. Requires a running event loop and
     an active kernel. Idempotent — a second call is a no-op.
 
+    Also switches the kernel's settings to serve from memory (settings and
+    secrets loaded once, here) and starts the settings watcher
+    (_settings_loop) that keeps them current. A store that can't be read
+    raises here: a process that can't read its settings should not start.
+
     Deliberately NOT called by arc.boot() — see module docstring."""
-    global _bridge_task, _bridge_signal_installed, _bridge_pidfile
+    global _bridge_task, _settings_task, _bridge_signal_installed, _bridge_pidfile, _bridge_role
     if _bridge_task is not None and not _bridge_task.done():
         return
     kernel = _state.get_kernel()
     if kernel is None:
         raise EventsError("install_process_bridge() requires arc.boot() first.")
+    loop = asyncio.get_running_loop()
+    if kernel.settings is not None:
+        kernel.settings.serve_from_memory()
+        _settings_task = loop.create_task(_settings_loop())
 
     how = _install_signal_handler()
     _bridge_signal_installed = how != "unavailable"
+    _bridge_role = role
     if kernel.project_root is not None:
-        _bridge_pidfile = register_process(kernel.project_root, role=role)
-    _bridge_task = asyncio.get_running_loop().create_task(_bridge_loop(poll_interval))
+        _bridge_pidfile = register_process(
+            kernel.project_root, role=role, settings_at_start=_settings_at_start(kernel)
+        )
+    _bridge_task = loop.create_task(_bridge_loop(poll_interval))
     _logger.info(
         "%s ready (pid=%s)",
         role,
         os.getpid(),
-        extra={"role": role, "pid": os.getpid(), "signal": how, "poll_interval": poll_interval},
+        extra={
+            "role": role, "pid": os.getpid(), "signal": how, "poll_interval": poll_interval,
+            "settings": "memory" if _settings_task is not None else "none",
+        },
     )
 
 
 async def uninstall_process_bridge() -> None:
     """Tear the bridge down: cancel the watcher, restore SIGUSR1's default
-    disposition, remove this process's registry entry. Safe to call even
+    disposition, remove this process's registry entry, and put the
+    settings back to reading the store on every call. Safe to call even
     if install never ran."""
-    global _bridge_task, _bridge_signal_installed, _bridge_pidfile
-    task, _bridge_task = _bridge_task, None
-    if task is not None:
+    global _bridge_task, _settings_task, _bridge_signal_installed, _bridge_pidfile
+    tasks = [t for t in (_bridge_task, _settings_task) if t is not None]
+    _bridge_task = _settings_task = None
+    loop = asyncio.get_running_loop()
+    for task in [*tasks, *(t for t in list(_dispatching) if t.get_loop() is loop)]:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    kernel = _state.get_kernel()
+    if tasks and kernel is not None and kernel.settings is not None:
+        kernel.settings.serve_from_store()
     if _bridge_signal_installed and BRIDGE_SIGNAL is not None:
         with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
             asyncio.get_running_loop().remove_signal_handler(BRIDGE_SIGNAL)

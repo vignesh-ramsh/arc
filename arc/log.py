@@ -236,12 +236,14 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             default=DEFAULT_LEVEL,
             doc="How much detail goes into the logs: `DEBUG` (most), `INFO` (the default), `WARNING`, `ERROR` or "
             "`CRITICAL` (least).",
+            applies="restart",
         )
         settings.declare(
             LOG_MAX_BYTES_KEY,
             type=int,
             default=DEFAULT_MAX_BYTES,
             doc="How big each log file may grow, in bytes, before it is rotated (default 10 MB).",
+            applies="restart",
         )
         settings.declare(
             LOG_BACKUP_COUNT_KEY,
@@ -249,6 +251,7 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             default=DEFAULT_BACKUP_COUNT,
             doc="How many old copies of each log file are kept after it is rotated. The default is 5. Older ones "
             "are deleted.",
+            applies="restart",
         )
         settings.declare(
             LOG_COLLECTOR_KEY,
@@ -257,6 +260,7 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             doc="When on (the default), `arc run` starts one log collector that is the only program writing the "
             "`logs/*.jsonl` files, which avoids clashes between workers. When off, every process writes the "
             "log files itself.",
+            applies="restart",
         )
         settings.declare(
             LOG_FLUSH_MS_KEY,
@@ -265,6 +269,7 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             doc="How many milliseconds each process gathers log lines before sending them to the collector, and "
             "how long the collector gathers them before writing them out in one go. A bigger number means "
             "fewer writes but logs appear slightly later.",
+            applies="restart",
         )
         level_name = settings.get(LOG_LEVEL_KEY) or DEFAULT_LEVEL
         max_bytes = int(settings.get(LOG_MAX_BYTES_KEY) or DEFAULT_MAX_BYTES)

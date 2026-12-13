@@ -150,6 +150,7 @@ def declare(kernel: Any) -> None:
         doc="The address of the OpenTelemetry collector that receives traces, for example "
         "`http://localhost:4318/v1/traces`. If empty (the default), tracing is completely off and nothing "
         "extra runs. Restart to apply.",
+        applies="restart",
     )
     kernel.settings.declare(
         SAMPLE_RATE_PERCENT_KEY,
@@ -157,6 +158,7 @@ def declare(kernel: Any) -> None:
         default=100,
         doc="What percentage (0-100) of requests are traced once tracing is on. The choice is made once at the "
         "start of a request, and every step inside that request follows it.",
+        applies="restart",
     )
     kernel.settings.declare(
         EXPORT_TIMEOUT_KEY,
@@ -165,6 +167,7 @@ def declare(kernel: Any) -> None:
         doc="How many seconds ARC spends trying to send one batch of trace data to the collector, retries "
         "included, before it drops it (1-60). If the collector is down, this is how long each waiting batch "
         "delays a process that is stopping.",
+        applies="restart",
     )
     kernel.settings.declare(
         SHUTDOWN_TIMEOUT_KEY,

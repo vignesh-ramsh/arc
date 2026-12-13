@@ -55,6 +55,7 @@ FINAL_COLUMNS = [
     ("description_by", "TEXT", 0, None, 0),
     ("description_at", "TEXT", 0, None, 0),
     ("type", "TEXT", 0, None, 0),
+    ("applies", "TEXT", 0, None, 0),
 ]
 
 

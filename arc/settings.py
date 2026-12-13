@@ -23,14 +23,46 @@ to remember whether a key is secret on every subsequent get().
 A project created before this (a plain-text .arc/arc.toml [settings] table
 + a Fernet-blob .arc/arc.secrets) is migrated automatically, once, the first
 time SettingsManager opens it — see _migrate_legacy_store_if_needed below.
+
+How a value is read
+-------------------
+In a long-running process — every gateway and lineup worker, which run
+arc.events' process bridge — every value is read from memory
+(serve_from_memory): plain settings and secrets alike, loaded once when the
+bridge starts. A read then touches no file at all, so a request never waits
+on the store or fails because it can't be read. The bridge checks the store
+for a change every half second, from any process (`arc settings set`, the
+admin console, code); that check costs about a microsecond and needs no
+database. On a change it loads everything again and sends
+`system.settings_changed` with the changed keys, so the new values are in
+use in every process within about half a second. A write made in this
+process is in use at once.
+
+Everywhere else (the CLI, scripts, tests) nothing is held: each read asks
+the store, plain values through a small cache that is dropped whenever
+anything changes. That is how every process read before.
+
+When a change is used
+---------------------
+Each setting says so when it is declared (`declare(applies=...)`, APPLIES):
+`live` (the default) is used within half a second, as above. A `restart`
+setting is read once when ARC starts (a connection pool, the gateway's
+middleware, the time zone of the database sessions): a process serving from
+memory keeps the value it started with even after a save, so nothing in it
+mixes the old value and the new one, and `arc restart` puts the new one in
+use. waiting_for_restart() says which saved changes are not in use yet, and
+in which processes. A `deploy` setting is read only by `arc deploy` (and
+`arc run` when it starts).
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,6 +76,9 @@ from . import store
 _logger = logging.getLogger("arc.settings")
 
 REDACTED = "********"
+
+#: When a change to a setting is used, as its declare(applies=...) says (see "When a change is used" above).
+APPLIES = ("live", "restart", "deploy")
 
 #: Where secrets live, chosen by `[secrets].provider` in .arc/arc.toml.
 #:   local_file  (default) encrypted in .arc/arc.store.db with .arc/arc.mkey; `arc settings set
@@ -144,6 +179,49 @@ def _default_matches_type(default: Any, type_: type) -> bool:
     return isinstance(default, type_)
 
 
+_MISSING = object()
+
+#: How often a failure to check the store for changes is logged, at most (it is retried every half second).
+_REFRESH_WARN_INTERVAL_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    """Everything get() needs, read from the store in one go (SettingsManager.serve_from_memory). Never changed
+    once made: a change makes a new one, swapped in whole."""
+
+    rows: dict  # key -> (plain value | None, is_secret, stored type | None), as store.all_values() gives it
+    secrets: dict  # key -> decrypted value, or the SecretsError reading it raises (store.all_secrets)
+    provider: Any  # secrets_provider(), or the SettingsError reading it raised
+    data_version: int  # PRAGMA data_version when it was read: another process has written when this moves
+    write_epoch: int  # store.write_epoch() when it was read: this process has written when this moves
+    stamps: dict  # key -> updated_at (store.all_stamps): when each value was last written
+
+
+def _raise_again(exc: Exception) -> None:
+    """Raise a fresh copy of a stored error, so the stored one does not collect a traceback on every read."""
+    raise type(exc)(*exc.args)
+
+
+def _fingerprint(row: tuple | None, stamp: str | None) -> str:
+    """What a process records of a `restart` value it holds (boot_fingerprints), so another can tell whether the
+    saved value is still that one without the value leaving the store: a hash of a plain value (anyone who can
+    read the process registry can read the store beside it), only the write time of a secret."""
+    if row is None:
+        return "unset"
+    value, is_secret_key, _ = row
+    if is_secret_key:
+        return f"secret written {stamp}"
+    if value is None:  # a row kept for its description, with no value: the default
+        return "unset"
+    return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
+
+
+def _secret_signature(value: Any) -> Any:
+    """What tells two loads of one secret apart: its value, or for one that could not be read, what went wrong."""
+    return (type(value).__name__, str(value)) if isinstance(value, Exception) else value
+
+
 @dataclass(frozen=True)
 class SettingSpec:
     """What a plugin declared about one settings key at register() time —
@@ -155,6 +233,7 @@ class SettingSpec:
     default: Any
     doc: str
     operator_only: bool = False
+    applies: str = "live"  # when a change is used: one of APPLIES
 
 
 class SettingsManager:
@@ -189,10 +268,31 @@ class SettingsManager:
         #
         # Never caches a secret: a masked read is cheap anyway, and a
         # revealed value is never held in process memory beyond the call.
-        # Invalidated by _cache_epoch() below.
+        # Invalidated by _cache_epoch() below. This is the CLI's path; a
+        # long-running process serves from memory instead, secrets included
+        # (serve_from_memory, below).
         self._value_cache: dict[str, Any] = {}
         self._cache_data_version: int | None = None
         self._cache_write_epoch: int = -1
+
+        # Set by serve_from_memory() (the process bridge, in a long-running process): when not None, get() reads
+        # only this, secrets included, and never the store. _memory_values holds the plain values already coerced
+        # from it; _pending_changes the keys changed since refresh() last reported them (a dict used as an ordered
+        # set: this module's own set() shadows the builtin).
+        self._memory: _Snapshot | None = None
+        self._memory_values: dict[str, Any] = {}
+        self._pending_changes: dict[str, None] = {}
+        # serving from memory: the snapshot loaded when the process started, which `restart` settings keep being
+        # read from; and the `restart` keys saved since the last saved_for_restart() (a dict used as an ordered set)
+        self._boot: _Snapshot | None = None
+        self._saved_for_restart: dict[str, None] = {}
+        self._applies_given: dict[str, str] = {}  # the keys whose declare() named `applies` explicitly
+        self._refresh_warned_at: float | None = None
+        # broadcasts_received(): the broadcast counters last seen, and the store's change counters when they were
+        # read (None until the first look, which only takes note)
+        self._broadcasts_seen: dict[str, int] | None = None
+        self._broadcasts_version: int | None = None
+        self._broadcasts_epoch: int = -1
 
         self._migrate_legacy_store_if_needed()
         self._conn = store.open_db(self.db_path)
@@ -315,8 +415,13 @@ class SettingsManager:
         own secrets on hot paths (authn's CSRF key on every cookie-authenticated
         POST), so an automatic audit write here would put a SQLite commit on
         every request. Code that shows a secret to a person records that
-        explicitly with record_secret_access()."""
+        explicitly with record_secret_access().
+
+        In a process serving from memory (see the module docstring) this
+        reads nothing but memory, for a secret too."""
         spec = self._declared_specs.get(key)
+        if self._memory is not None:
+            return self._get_from_memory(key, reveal, spec)
 
         # Plain-key fast path — see _value_cache's own comment. Skipped
         # for reveal=True: a secret is read fresh from the store each time.
@@ -348,6 +453,238 @@ class SettingsManager:
         self._value_cache[key] = resolved
         return resolved
 
+    def _get_from_memory(self, key: str, reveal: bool, spec: "SettingSpec | None") -> Any:
+        """get() in a process serving from memory: the same answers, read from the snapshot alone."""
+        cached = self._memory_values.get(key, _MISSING)  # plain keys only: reveal changes nothing for them
+        if cached is not _MISSING:
+            return cached
+        # a `restart` setting keeps the value this process started with (see "When a change is used")
+        restart = spec is not None and spec.applies == "restart" and self._boot is not None
+        snapshot = self._boot if restart else self._memory
+        value, is_secret_key, stored_type = snapshot.rows.get(key, (None, False, None))
+        default = spec.default if spec is not None else None
+        if is_secret_key:
+            if isinstance(snapshot.provider, Exception):
+                _raise_again(snapshot.provider)
+            if snapshot.provider == "env":
+                return self._get_env_secret(key, reveal, spec, stored_type)
+            real = snapshot.secrets.get(key)
+            if not reveal:
+                return REDACTED if real is not None else default
+            if real is None:
+                return default
+            if isinstance(real, Exception):
+                _raise_again(real)
+            return self._coerce_or_raise(key, real, spec, stored_type)
+        resolved = default if value is None else self._coerce_or_raise(key, value, spec, stored_type)
+        self._memory_values[key] = resolved
+        return resolved
+
+    # ------------------------------------------------------------------ #
+    # Serving from memory — see the module docstring. Switched on and off
+    # by arc.events' process bridge; refresh() is what its watcher calls.
+    # ------------------------------------------------------------------ #
+    @property
+    def serving_from_memory(self) -> bool:
+        return self._memory is not None
+
+    def serve_from_memory(self) -> None:
+        """From now on, read every value from memory: load them all (secrets decrypted) once, here. refresh() picks
+        up changes. Raises if the store can't be read: a process that can't read its settings shouldn't start."""
+        snapshot = self._read_snapshot()
+        self._memory_values.clear()
+        self._pending_changes.clear()
+        self._saved_for_restart.clear()
+        self._memory = self._boot = snapshot
+        self._broadcasts_seen = None
+        self.broadcasts_received()  # takes note of where they stand: only what is sent from now on is received
+
+    def serve_from_store(self) -> None:
+        """Back to reading the store on every call, as the CLI does (the bridge was taken down)."""
+        self._memory = self._boot = None
+        self._memory_values.clear()
+        self._pending_changes.clear()
+        self._saved_for_restart.clear()
+        self._value_cache.clear()
+        self._broadcasts_seen = None
+
+    # ------------------------------------------------------------------ #
+    # Broadcasts — arc.events.broadcast() sends one, its watcher receives
+    # them. Kept in this store because every process on the server
+    # already watches it (see store.ring).
+    # ------------------------------------------------------------------ #
+    def broadcast(self, name: str) -> None:
+        store.ring(self._conn, name)
+
+    def broadcasts_received(self) -> list[str]:
+        """The names broadcast since the last call, by any process on this server (this one included), sorted; the
+        first call only takes note. About a microsecond when nothing was sent. If the store can't be read, nothing
+        is received this time (logged at most once a minute) and the next call catches up: counters are kept, not
+        consumed."""
+        try:
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            epoch = store.broadcast_epoch()
+            if self._broadcasts_seen is not None and version == self._broadcasts_version and epoch == self._broadcasts_epoch:
+                return []
+            counters = store.broadcast_counters(self._conn)
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            self._warn_store_unreadable(exc)
+            return []
+        seen = self._broadcasts_seen
+        received = [] if seen is None else sorted(n for n, c in counters.items() if seen.get(n) != c)
+        self._broadcasts_seen, self._broadcasts_version, self._broadcasts_epoch = counters, version, epoch
+        return received
+
+    def _warn_store_unreadable(self, exc: Exception) -> None:
+        now = time.monotonic()
+        if self._refresh_warned_at is None or now - self._refresh_warned_at >= _REFRESH_WARN_INTERVAL_SECONDS:
+            self._refresh_warned_at = now
+            _logger.warning(
+                "could not check the settings store for changes (%s: %s); the values already loaded stay in use",
+                type(exc).__name__, exc,
+            )
+
+    def refresh(self) -> list[str]:
+        """Load the values again if the store has changed since they were loaded, from any process, and return the
+        keys whose value IN USE changed since the last call: names only, never values. A `restart` setting's value
+        in use does not change, so a save of one is not here but in saved_for_restart(). Costs about a microsecond when
+        nothing changed (one `PRAGMA data_version`, no query). If the store can't be read, the values already in
+        memory stay in use (logged at most once a minute) and the next call tries again. A no-op returning [] when
+        not serving from memory."""
+        snapshot = self._memory
+        if snapshot is None:
+            return []
+        try:
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            if version != snapshot.data_version or store.write_epoch() != snapshot.write_epoch:
+                self._swap_in(self._read_snapshot())
+        except Exception as exc:  # noqa: BLE001 - the values in use stay; this is retried in half a second
+            self._warn_store_unreadable(exc)
+        changed = list(self._pending_changes)
+        self._pending_changes.clear()
+        return sorted(changed)
+
+    def _read_snapshot(self) -> _Snapshot:
+        # The change counters are read BEFORE the rows, so a write landing while they are read makes the next
+        # refresh() load again rather than be missed; and the read is repeated (twice more at most) if one did.
+        for _ in range(3):
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            epoch = store.write_epoch()
+            rows = store.all_values(self._conn)
+            secrets = store.all_secrets(self._conn, self.mkey_path)
+            stamps = store.all_stamps(self._conn)
+            if self._conn.execute("PRAGMA data_version").fetchone()[0] == version and store.write_epoch() == epoch:
+                break
+        try:
+            provider: Any = self.secrets_provider()
+        except SettingsError as exc:
+            provider = exc
+        return _Snapshot(
+            rows=rows, secrets=secrets, provider=provider, data_version=version, write_epoch=epoch, stamps=stamps
+        )
+
+    def _swap_in(self, new: _Snapshot) -> None:
+        old = self._memory
+        if old is not None:
+            for key in {*old.rows, *new.rows, *old.secrets, *new.secrets}:
+                if old.rows.get(key) != new.rows.get(key) or _secret_signature(
+                    old.secrets.get(key)
+                ) != _secret_signature(new.secrets.get(key)):
+                    self._note_change(key)
+            if old.provider != new.provider and not (
+                isinstance(old.provider, Exception) and isinstance(new.provider, Exception)
+            ):
+                # every secret may read differently now
+                for key, (_, is_secret_key, _) in {**old.rows, **new.rows}.items():
+                    if is_secret_key:
+                        self._note_change(key)
+        self._memory = new
+        self._memory_values.clear()
+
+    def _note_change(self, key: str) -> None:
+        spec = self._declared_specs.get(key)
+        if spec is not None and spec.applies == "restart":
+            self._saved_for_restart[key] = None  # saved, but this process keeps the value it started with
+        else:
+            self._pending_changes[key] = None
+
+    def saved_for_restart(self) -> list[str]:
+        """The `restart` settings saved (by any process) since the last call, sorted; names only. This process
+        keeps using the values it started with: they apply after a restart."""
+        saved = sorted(self._saved_for_restart)
+        self._saved_for_restart.clear()
+        return saved
+
+    def boot_fingerprints(self) -> dict[str, str]:
+        """For each `restart` setting, a fingerprint of the value this process started with (_fingerprint): what
+        arc.events records for the process, so waiting_for_restart() can tell, from any process, which saved
+        values it does not use yet. No value is in it. Empty when not serving from memory."""
+        if self._boot is None:
+            return {}
+        boot = self._boot
+        return {
+            key: _fingerprint(boot.rows.get(key), boot.stamps.get(key))
+            for key, spec in sorted(self._declared_specs.items())
+            if spec.applies == "restart"
+        }
+
+    def waiting_for_restart(self, project_root: Path | None = None) -> dict[str, list[dict]]:
+        """The `restart` settings whose saved value is not the one a running ARC process started with, each with
+        the processes ({"pid", "role"}) still on the old one; {} when nothing is waiting. Read from the process
+        registry (arc.events.list_processes), where every gateway and lineup worker records, when it starts, a
+        fingerprint of each `restart` value it holds (boot_fingerprints). Works from any process, the CLI too; a
+        process that started before this was recorded is left out. A plain value put back to what they started
+        with (an Undo) is not waiting; a secret saved again is, as it is told apart only by when it was written."""
+        from . import events
+
+        root = Path(project_root) if project_root is not None else self.arc_dir.parent
+        try:
+            rows = store.all_values(self._conn)
+            stamps = store.all_stamps(self._conn)
+        except sqlite3.Error:
+            return {}
+        out: dict[str, list[dict]] = {}
+        for info in events.list_processes(root, prune=False):
+            held = info.get("settings_at_start")
+            if not isinstance(held, dict):
+                continue
+            for key, fingerprint in held.items():
+                if _fingerprint(rows.get(key), stamps.get(key)) != fingerprint:
+                    out.setdefault(key, []).append({"pid": info.get("pid"), "role": info.get("role")})
+        return {key: sorted(found, key=lambda p: (str(p["role"]), p["pid"] or 0)) for key, found in sorted(out.items())}
+
+    def applies(self, key: str) -> str | None:
+        """When a change to `key` is used (one of APPLIES): as declared in this process, else as the last process
+        that booted the plugins copied into the store (sync_applies), else None (a key nobody declares)."""
+        spec = self._declared_specs.get(key)
+        if spec is not None:
+            return spec.applies
+        try:
+            return store.stored_applies(self._conn, key)
+        except sqlite3.Error:
+            return None
+
+    def sync_applies(self) -> int:
+        """Copy every declared key's label into the store (store.sync_applies), so `arc settings set` can say when a
+        change will be used without booting the plugins. Runs when ARC starts, next to sync_descriptions; a store
+        that can't be written is logged, not a reason to stop."""
+        try:
+            return store.sync_applies(self._conn, {key: spec.applies for key, spec in self._declared_specs.items()})
+        except sqlite3.Error as exc:
+            _logger.warning("could not copy the settings labels into the store (%s: %s)", type(exc).__name__, exc)
+            return 0
+
+    def _after_write(self) -> None:
+        """A write made through this manager is in use in this process at once, and reported by the next refresh().
+        If reading back fails, the write itself still stands: the next refresh() loads it (the write moved the
+        store's write epoch)."""
+        if self._memory is None:
+            return
+        try:
+            self._swap_in(self._read_snapshot())
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            _logger.warning("could not reload the settings after a write (%s: %s); retrying shortly", type(exc).__name__, exc)
+
     def _get_env_secret(
         self, key: str, reveal: bool, spec: "SettingSpec | None", stored_type: str | None = None
     ) -> Any:
@@ -367,7 +704,10 @@ class SettingsManager:
         The values stored locally, and every `ARC_SECRET_*` environment variable: a process
         under the `env` provider must scrub those too, and one that switched to it from the
         local file may still hold old values worth scrubbing."""
-        values = store.all_secret_values(self._conn, self.mkey_path)
+        if self._memory is not None:  # the copy in memory, which every get() serves (no store read on a 500)
+            values = [v for v in self._memory.secrets.values() if isinstance(v, str)]
+        else:
+            values = store.all_secret_values(self._conn, self.mkey_path)
         values += [v for k, v in os.environ.items() if k.startswith(ENV_SECRET_PREFIX) and v]
         return values
 
@@ -441,6 +781,7 @@ class SettingsManager:
             store.set_secret(
                 self._conn, self.mkey_path, key, value, updated_by, type_=type, description=new_description
             )
+            self._after_write()
             return
 
         if store.is_secret(self._conn, key):
@@ -450,6 +791,7 @@ class SettingsManager:
             )
 
         store.set_plain(self._conn, key, value, updated_by, type_=type, description=new_description)
+        self._after_write()
 
     def _check_new_key(self, key: str, type_: str | None, spec: SettingSpec | None) -> None:
         if type_ is not None and type_ not in _TYPES_BY_NAME:
@@ -486,7 +828,9 @@ class SettingsManager:
     def delete(self, key: str, operator: bool = False) -> bool:
         self._require_operator(key, self._declared_specs.get(key), operator)
         self._value_cache.pop(key, None)  # same reasoning as set() above
-        return store.delete_key(self._conn, key)
+        deleted = store.delete_key(self._conn, key)
+        self._after_write()
+        return deleted
 
     # ------------------------------------------------------------------ #
     # NEW — needed by arc.boot() / plugin register(): declare a key's
@@ -503,11 +847,19 @@ class SettingsManager:
         default: Any = None,
         doc: str = "",
         operator_only: bool = False,
+        applies: str | None = None,
     ) -> None:
         """
         Declare a key's secret-ness (as before) and, optionally, its type/
         default/doc (§1 P0) — called once per key from the owning plugin's
-        register(kernel), every boot. Idempotent: re-declaring the same key
+        register(kernel), every boot.
+
+        `applies` says when a change is used (APPLIES; "When a change is
+        used" in the module docstring): `live` (the default), `restart` for a
+        value read once when the process starts, `deploy` for one only
+        `arc deploy` reads. Left out, a key declared again keeps what an
+        earlier declare() said; two declare() calls naming different values
+        are an error, like two types. Idempotent: re-declaring the same key
         with the same type is a no-op; a *different* type from a previous
         declare() (two call sites disagreeing about one key) is a hard
         error, same posture as the existing secret/plain collision below.
@@ -523,6 +875,13 @@ class SettingsManager:
                 f"declare('{key}', type={type!r}): only int/float/bool/str "
                 f"are supported settings types."
             )
+        if applies is not None and applies not in APPLIES:
+            raise SettingsError(f"declare('{key}', applies={applies!r}): it must be one of {', '.join(APPLIES)}.")
+        if applies is not None and self._applies_given.get(key, applies) != applies:
+            raise SettingsError(
+                f"'{key}' was already declared with applies={self._applies_given[key]!r}; this call declares "
+                f"{applies!r} — two declare() call sites disagree about when a change to it is used."
+            )
         if type is not None and default is not None and not _default_matches_type(default, type):
             raise SettingsError(
                 f"declare('{key}', type={type.__name__}, default={default!r}): "
@@ -536,6 +895,7 @@ class SettingsManager:
         # uncoerced string, or a None where there's now a real default — is
         # wrong the instant this lands.
         self._value_cache.pop(key, None)
+        self._memory_values.pop(key, None)
 
         declared = store.is_secret(self._conn, key)
 
@@ -549,6 +909,7 @@ class SettingsManager:
                         f"into the secret store, or delete it first."
                     )
                 store.declare_secret_key(self._conn, key)
+                self._after_write()
         elif declared:
             raise SettingsError(
                 f"'{key}' is declared as a secret; delete it first if it "
@@ -566,8 +927,16 @@ class SettingsManager:
                     f"{type.__name__} — two declare() call sites disagree "
                     f"about this key's type."
                 )
+        if applies is not None:
+            self._applies_given[key] = applies
+        previous = self._declared_specs.get(key)
         self._declared_specs[key] = SettingSpec(
-            key=key, type=type, default=default, doc=doc, operator_only=operator_only
+            key=key,
+            type=type,
+            default=default,
+            doc=doc,
+            operator_only=operator_only,
+            applies=applies or (previous.applies if previous is not None else "live"),
         )
 
     def validate_declared(self) -> None:
@@ -662,6 +1031,8 @@ class SettingsManager:
                 "doc": (row["description"] if row and row["description"] else code_doc),
                 "code_doc": code_doc,
                 "operator_only": bool(spec and spec.operator_only),
+                # when a change is used (APPLIES): as declared here, else as copied into the store at boot
+                "applies": spec.applies if spec else (row.get("applies") if row else None),
                 "doc_edited": bool(row and row["description_edited"]),
                 "doc_by": row["description_by"] if row else None,
                 "doc_at": row["description_at"] if row else None,
@@ -801,10 +1172,19 @@ def declare(
     default: Any = None,
     doc: str = "",
     operator_only: bool = False,
+    applies: str | None = None,
 ) -> None:
     return _bound_manager().declare(
-        key, secret=secret, type=type, default=default, doc=doc, operator_only=operator_only
+        key, secret=secret, type=type, default=default, doc=doc, operator_only=operator_only, applies=applies
     )
+
+
+def applies(key: str) -> str | None:
+    return _bound_manager().applies(key)
+
+
+def waiting_for_restart() -> dict[str, list[dict]]:
+    return _bound_manager().waiting_for_restart()
 
 
 def is_secret(key: str) -> bool:

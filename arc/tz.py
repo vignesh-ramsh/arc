@@ -43,13 +43,20 @@ def declare(kernel: Any) -> None:
         doc=(
             "The time zone ARC uses for every date and time it stores or shows. Give an IANA name such as `UTC`, "
         "`Asia/Kolkata` or `America/New_York`. It is also used to read a date and time that arrives without a "
-        "time zone."
+        "time zone. Read when ARC starts, by the code and by every database connection alike, so a change "
+        "applies after a restart and the two never disagree."
         ),
+        applies="restart",
     )
 
 
 def server_timezone() -> ZoneInfo:
-    """The configured arc_server_timezone as a real tzinfo object. Raises
+    """The configured arc_server_timezone as a real tzinfo object. Declared
+    `restart` (arc.settings APPLIES): a running gateway or lineup worker gets
+    the zone it started with, the same one its database sessions were given
+    when they opened, even after the setting is saved. Before, a change was
+    used at once here but not by the sessions, and the two disagreed on what
+    "today" was until the next restart. Raises
     SettingsError (naming the bad value, with a fix command) if it isn't a
     real IANA zone name."""
     name = _settings.get(SERVER_TIMEZONE_KEY) or DEFAULT_SERVER_TIMEZONE

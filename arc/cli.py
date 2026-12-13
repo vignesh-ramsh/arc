@@ -1148,16 +1148,17 @@ def clear_cache() -> None:
 #             setting's VALUE, never in kernel code.
 # --------------------------------------------------------------------------- #
 POOL_MAX_SIZE_KEY = "pgdb_pool_max_size"
-#: Who may read /metrics through the nginx site `arc deploy prod` writes, besides this machine.
-DEPLOY_METRICS_ALLOW_KEY = "deploy_metrics_allow"
-#: The per-address limit on /login in that site: rate, burst, and networks exempt from it.
-NGINX_LOGIN_RATE_KEY = "nginx_login_rate"
-NGINX_LOGIN_BURST_KEY = "nginx_login_burst"
-NGINX_LOGIN_ALLOW_KEY = "nginx_login_allow"
-#: How long nginx waits for the app on an ordinary request (WebSockets keep their own, longer one).
-NGINX_READ_TIMEOUT_KEY = "nginx_read_timeout"
-#: The same, for a route that streams its upload to disk (filer's file upload): the app answers once the file is stored.
-NGINX_UPLOAD_TIMEOUT_KEY = "nginx_upload_timeout"
+# What `arc deploy prod` writes into the nginx site (declared, with descriptions, in arc.deploy_settings): who may
+# read /metrics besides this machine; the per-address limit on /login (rate, burst, networks exempt); how long nginx
+# waits for the app on an ordinary request (WebSockets keep their own, longer one) and on a streaming upload.
+from .deploy_settings import (  # noqa: E402
+    DEPLOY_METRICS_ALLOW_KEY,
+    NGINX_LOGIN_ALLOW_KEY,
+    NGINX_LOGIN_BURST_KEY,
+    NGINX_LOGIN_RATE_KEY,
+    NGINX_READ_TIMEOUT_KEY,
+    NGINX_UPLOAD_TIMEOUT_KEY,
+)
 #: The contract with pgdb (the kernel doesn't import it to read these): the plan `arc deploy` stores,
 #: the same plan `arc run` hands its children, and the variable naming each child's kind.
 PGDB_PLAN_KEY = "pgdb_connection_plan"
@@ -3039,11 +3040,13 @@ def settings_list(
     wanted_kind = "secret" if secrets else "setting"
     noun = "secrets" if secrets else "settings"
     data = {key: info for key, info in mgr.list_all().items() if info["kind"] == wanted_kind}
+    # read from the store and the process registry: needs no boot, and secrets are never labelled waiting here
+    waiting = {} if secrets else SettingsManager(root / ".arc").waiting_for_restart(root)
     if not data:
         console.print(f"[dim]no {noun} declared or set yet.[/dim]")
     else:
         table = Table()
-        for col in ("key", "value", "kind", "type", "default", "doc"):
+        for col in ("key", "value", "kind", "type", "default", "applies", "doc"):
             table.add_column(col)
         for key, info in sorted(data.items()):
             if secrets:
@@ -3054,8 +3057,17 @@ def settings_list(
             else:
                 value = info["value"] or "[dim](unset)[/dim]"
                 default = "-" if info["default"] is None else str(info["default"])
-            table.add_row(key, value, info["kind"], info["type"] or "-", default, info["doc"] or "")
+            applies = info.get("applies") or "-"
+            if key in waiting:
+                applies = f"[yellow]{applies}: waiting[/yellow]"
+            table.add_row(key, value, info["kind"], info["type"] or "-", default, applies, info["doc"] or "")
         console.print(table)
+    shown_waiting = [key for key in waiting if key in data]
+    if shown_waiting:
+        console.print(
+            f"\n[yellow]Saved, not in use until a restart (`arc restart`):[/yellow] {', '.join(shown_waiting)} "
+            f"— see `arc settings pending`."
+        )
     if not booted:
         err_console.print(f"\nboot failed: {boot_error}")
         console.print(
@@ -3125,6 +3137,37 @@ def settings_set(
     shown = REDACTED if secret else value
     saved = [part for part, given in (("secret", secret), (type_name, type_name), ("with a description", description)) if given]
     console.print(f"[green]Set {key} = {shown}[/green]" + (f" ({', '.join(saved)})" if saved else ""))
+    _say_when_used(mgr, root, key)
+
+
+def _process_counts(processes: list[dict]) -> str:
+    """'2 gateway, 3 lineup' for a list of registry entries."""
+    counts: dict[str, int] = {}
+    for p in processes:
+        role = str(p.get("role") or "process")
+        counts[role] = counts.get(role, 0) + 1
+    return ", ".join(f"{n} {role}" for role, n in sorted(counts.items()))
+
+
+def _say_when_used(mgr: SettingsManager, root: Path, key: str) -> None:
+    """After `arc settings set/delete`: when the change is used, by the key's label (arc.settings APPLIES), which
+    the last boot copied into the store, so this needs no boot. Nothing for a key no plugin declares."""
+    applies = mgr.applies(key)
+    if applies == "restart":
+        waiting = mgr.waiting_for_restart(root).get(key, [])
+        if waiting:
+            n = len(waiting)
+            who = f"{n} running process{'' if n == 1 else 'es'} ({_process_counts(waiting)})"
+            console.print(
+                f"Applies after a restart (`arc restart`): until then {who} "
+                f"{'keeps the value it' if n == 1 else 'keep the value they'} started with."
+            )
+        else:
+            console.print("Applies after a restart (`arc restart`): ARC reads it once, when it starts.")
+    elif applies == "deploy":
+        console.print("Used at the next `arc deploy` (or when `arc run` starts again): nothing running reads it.")
+    elif applies == "live":
+        console.print("[dim]In use within a second in every running ARC process.[/dim]")
 
 
 @settings_app.command("delete")
@@ -3135,9 +3178,33 @@ def settings_delete(key: str) -> None:
     existed = mgr.delete(key, operator=True)
     if existed:
         console.print(f"[green]Deleted '{key}'.[/green]")
+        _say_when_used(mgr, root, key)
     else:
         err_console.print(f"'{key}' was not set.")
         raise typer.Exit(code=1)
+
+
+@settings_app.command("pending")
+def settings_pending() -> None:
+    """The settings saved since a running ARC process started that apply only after a restart, and which processes
+    still use the value they started with. Empty when every running process uses what is saved. `arc restart`
+    puts them in use."""
+    root = find_project_root()
+    if root is None:
+        err_console.print("Not inside an ARC project — no .arc/arc.toml found.")
+        raise typer.Exit(code=1)
+    mgr = SettingsManager(root / ".arc")
+    waiting = mgr.waiting_for_restart(root)
+    if not waiting:
+        console.print("[green]Nothing waiting: every running ARC process uses the saved settings.[/green]")
+        return
+    table = Table()
+    for col in ("key", "still using the value they started with"):
+        table.add_column(col)
+    for key, processes in waiting.items():
+        table.add_row(key, ", ".join(f"{p['role']} {p['pid']}" for p in processes))
+    console.print(table)
+    console.print("Run `arc restart` to put them in use.")
 
 
 @settings_app.command("access-log")

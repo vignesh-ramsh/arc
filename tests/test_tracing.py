@@ -330,12 +330,23 @@ class TestStoppingWithACollectorThatIsDown:
 
 
 class TestExportTimeout:
-    def test_the_exporter_gets_the_configured_timeout(self, booted_project):
+    def test_the_exporter_gets_the_configured_timeout(self, booted_project, monkeypatch):
+        # Assert on what arc hands the exporter: OTel's private `_timeout` attribute is gone in 1.46.
+        from opentelemetry.exporter.otlp.proto.http import trace_exporter
+
+        real, seen = trace_exporter.OTLPSpanExporter, {}
+
+        class Recording(real):
+            def __init__(self, *args, **kwargs):
+                seen.update(kwargs)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(trace_exporter, "OTLPSpanExporter", Recording)
         arc.settings.set("tracing_otlp_endpoint", _dead_endpoint())
         arc.settings.set("tracing_export_timeout_seconds", "7")
         start_exporter(role="test-role")
         try:
-            assert tracing._exporter._timeout == 7.0  # OTLPSpanExporter's own attribute
+            assert seen["timeout"] == 7.0
         finally:
             stop_exporter()
 

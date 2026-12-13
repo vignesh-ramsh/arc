@@ -27,6 +27,10 @@ one `.arc/arc.store.db` holding three tables:
                           SQLite file shared by every worker process, per
                           request, serialised them all behind SQLite's
                           single writer lock.
+  * `broadcast`           one counter per event name sent with
+                          arc.events.broadcast() ("this changed, read it
+                          again", from any process on this server). No
+                          setting or secret is in it. See ring().
 
 `.arc/arc.mkey` stays a plain file outside this database on purpose — it's
 the key that unlocks the `secret` table, so it cannot live inside the
@@ -74,6 +78,11 @@ CREATE TABLE IF NOT EXISTS secret_access_log (
     accessed_at TEXT NOT NULL,
     accessed_by TEXT
 );
+CREATE TABLE IF NOT EXISTS broadcast (
+    name        TEXT PRIMARY KEY,
+    counter     INTEGER NOT NULL,
+    sent_at     TEXT NOT NULL
+);
 """
 
 #: The columns added to `setting` after the first release, and the SQL that adds each to a store made before it.
@@ -89,6 +98,7 @@ _ADDED_COLUMNS = (
     ("description_by", "TEXT"),
     ("description_at", "TEXT"),
     ("type", "TEXT"),
+    ("applies", "TEXT"),  # when a change is used: live / restart / deploy, as declared (sync_applies)
 )
 
 #: The types a key added by hand may be given: the same closed set `declare(type=...)` accepts.
@@ -208,6 +218,44 @@ def _bump_write_epoch() -> None:
     _write_epoch += 1
 
 
+# ---------------------------------------------------------------------- #
+# Broadcasts (arc.events.broadcast): one row per event name, whose counter
+# goes up each time it is sent. Every process on this server already
+# watches this file for a change every half second (arc.events'
+# _settings_loop, for the settings), so a counter going up reaches them
+# all with no signal and no database. Not a queue: two sends between two
+# looks are one delivery, which is all a "this changed, read it again"
+# event needs. Its own epoch, not _write_epoch, so a broadcast sent in
+# this process does not make its SettingsManager reload the settings. One
+# from another process moves data_version, so the others read the settings
+# once and find nothing changed: a millisecond, on a rare admin write.
+# ring() runs on the caller's thread and waits at most the connection's
+# 5 s busy timeout for another process's write (milliseconds in practice).
+# ---------------------------------------------------------------------- #
+_broadcast_epoch = 0
+
+
+def broadcast_epoch() -> int:
+    """Bumped by every ring() in this process (data_version does not move for this connection's own writes)."""
+    return _broadcast_epoch
+
+
+def ring(conn: sqlite3.Connection, name: str) -> None:
+    """Send the broadcast `name`: its counter goes up by one."""
+    global _broadcast_epoch
+    conn.execute(
+        "INSERT INTO broadcast (name, counter, sent_at) VALUES (?, 1, ?) "
+        "ON CONFLICT(name) DO UPDATE SET counter = counter + 1, sent_at = excluded.sent_at",
+        (name, _now()),
+    )
+    conn.commit()
+    _broadcast_epoch += 1
+
+
+def broadcast_counters(conn: sqlite3.Connection) -> dict[str, int]:
+    return {name: counter for name, counter in conn.execute("SELECT name, counter FROM broadcast")}
+
+
 def _first_write(type_: str | None, description: str | None, by: str | None, now: str) -> tuple:
     """The `type` and description columns for a row being created. They are applied only when the key is new:
     a key that already has a row keeps its type and its description, whatever a later write says."""
@@ -307,6 +355,64 @@ def all_secret_values(conn: sqlite3.Connection, mkey_path: Path) -> list[str]:
         except (InvalidToken, UnicodeDecodeError):
             continue
     return values
+
+
+def all_values(conn: sqlite3.Connection) -> dict[str, tuple[str | None, bool, str | None]]:
+    """Every key's (value, is_secret, type), in ONE query: what SettingsManager keeps in memory in a long-running
+    process (SettingsManager.serve_from_memory). value is always None for a secret row, as in get_setting_typed()."""
+    return {
+        key: (None if is_secret else value, bool(is_secret), type_)
+        for key, value, is_secret, type_ in conn.execute("SELECT key, value, is_secret, type FROM setting")
+    }
+
+
+def all_stamps(conn: sqlite3.Connection) -> dict[str, str]:
+    """Every key's `updated_at`: when its value was last written or cleared. What a process records, for the
+    settings it holds from when it started, so another can tell which of them changed since
+    (SettingsManager.waiting_for_restart). A description or label never moves it."""
+    return dict(conn.execute("SELECT key, updated_at FROM setting"))
+
+
+def sync_applies(conn: sqlite3.Connection, labels: dict[str, str]) -> int:
+    """Copy each declared key's label (when a change to it is used) into its row, so a process that has not booted
+    the plugins (`arc settings set` from a shell) can say when a change will be used. Only rows that already exist
+    (every documented key has one, see sync_descriptions) and whose label differs; changes no value and no
+    `updated_at`. Returns how many rows it wrote; with nothing to change it executes no write at all."""
+    if not labels:
+        return 0
+    have = dict(conn.execute("SELECT key, applies FROM setting"))
+    changed = [(label, key) for key, label in labels.items() if key in have and have[key] != label]
+    if not changed:
+        return 0
+    conn.executemany("UPDATE setting SET applies = ? WHERE key = ?", changed)
+    conn.commit()
+    return len(changed)
+
+
+def stored_applies(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT applies FROM setting WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def all_secrets(conn: sqlite3.Connection, mkey_path: Path) -> dict[str, str | SecretsError]:
+    """Every stored secret, decrypted, by key: the other half of what a long-running process keeps in memory. A
+    secret that cannot be decrypted maps to the SecretsError reveal_secret() would raise for it, so one bad row
+    does not stop the others loading and still fails the read of that key, as it always did. Nothing is
+    written, and no audit row: see reveal_secret()."""
+    rows = conn.execute("SELECT key, ciphertext FROM secret").fetchall()
+    if not rows:
+        return {}  # no master key needed for a store with no secrets, as before
+    try:
+        fernet = _fernet_from_mkey(mkey_path)
+    except SecretsError as exc:
+        return {key: exc for key, _ in rows}
+    out: dict[str, str | SecretsError] = {}
+    for key, ciphertext in rows:
+        try:
+            out[key] = fernet.decrypt(ciphertext).decode("utf-8")
+        except (InvalidToken, UnicodeDecodeError):
+            out[key] = SecretsError(f"Could not decrypt secret '{key}' — wrong master key, or the store is corrupt.")
+    return out
 
 
 def secrets_open_with(conn: sqlite3.Connection, fernet: Fernet) -> bool:
@@ -411,14 +517,15 @@ def delete_key(conn: sqlite3.Connection, key: str) -> bool:
 
 def list_all(conn: sqlite3.Connection) -> dict[str, dict]:
     out: dict[str, dict] = {}
-    for key, value, is_secret_flag, description, edited, by, at, type_ in conn.execute(
-        "SELECT key, value, is_secret, description, description_edited, description_by, description_at, type "
-        "FROM setting"
+    for key, value, is_secret_flag, description, edited, by, at, type_, applies in conn.execute(
+        "SELECT key, value, is_secret, description, description_edited, description_by, description_at, type, "
+        "applies FROM setting"
     ):
         out[key] = {
             "value": value,
             "is_secret": bool(is_secret_flag),
             "type": type_,
+            "applies": applies,
             "description": description,
             "description_edited": bool(edited),
             "description_by": by,

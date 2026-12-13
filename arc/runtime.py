@@ -203,6 +203,9 @@ def boot(
         # the admin Settings page reads (and lets an administrator rewrite) them. Writes nothing when nothing
         # changed, so the processes that start together do not queue up on the file.
         settings_manager.sync_descriptions()
+        # ...and when a change to each is used (live / restart / deploy), so `arc settings set` can say so
+        # without booting the plugins. After the descriptions: it labels only rows that exist.
+        settings_manager.sync_applies()
 
         missing_sdk = _errors.sentry_missing_notice(kernel)
         if missing_sdk:
