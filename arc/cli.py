@@ -1183,7 +1183,7 @@ def _resolve_worker_count(kernel: Any, key: str, *, ceiling: int = sizing.DEFAUL
     clamp here. Checked at read time, not at `arc settings set` time: that command is fully
     generic with no per-key validation, and a hand-edited value must be caught too."""
     raw = kernel.settings.get(key)
-    if not raw:
+    if raw is None or raw == "":  # not `not raw`: the key is an int now, and a 0 is a wrong value to report, not "unset"
         return sizing.calculate_worker_count(ceiling=ceiling)
     try:
         n = int(raw)
@@ -3108,18 +3108,30 @@ def settings_set(
     accepted only for a key that does not exist yet. To change an existing
     key's description use the admin Settings page; its type cannot change."""
     root = find_project_root()
-    mgr = SettingsManager(root / ".arc")
     type_name = value_type.value if value_type is not None else None
     creating = type_name is not None or description is not None
-    if creating:
-        # The plain manager cannot tell a key some plugin declared but nobody has set yet from a new one, so it
-        # would let this command re-describe or re-type it. Booting tells it.
+    # The plain manager reads the store only. That is enough to refuse a value of the wrong type (boot copies each
+    # declared type into the store) and to say when a change is used. It cannot run a key's own format check (a list
+    # of networks, a JSON object): that is code a plugin registers when it boots. So the project is booted for a key
+    # that has one, for a key being created (the plain manager cannot tell a declared key nobody has set from a new
+    # one), and for a key it has never seen (it may be declared, or new). Not for the rest.
+    mgr = SettingsManager(root / ".arc")
+    boot_error = None
+    if creating or mgr.has_stored_check(key) or not mgr.knows(key):
         mgr, boot_error = _settings_manager_that_knows_declared_keys(root)
-        if boot_error is not None:
-            err_console.print(
-                f"[yellow]note:[/yellow] the project did not boot, so '{key}' could not be checked against the keys "
-                f"plugins declare ({boot_error})"
-            )
+    if boot_error is not None and creating:
+        err_console.print(
+            f"[yellow]note:[/yellow] the project did not boot, so '{key}' could not be checked against what plugins "
+            f"declare for it (its type, its format) ({boot_error})"
+        )
+    # A new key is created with its type, which is fixed from then on. Only when the project booted: one that cannot
+    # boot yet (no database address, which is the first thing set) cannot say whether the key is declared.
+    if boot_error is None and type_name is None and not mgr.knows(key):
+        err_console.print(
+            f"'{key}' is a new setting: say what kind of value it holds with --type (str, int, float or bool). "
+            f"Its type is fixed once it exists and every later value is checked against it."
+        )
+        raise typer.Exit(code=1)
     try:
         mgr.set(
             key,

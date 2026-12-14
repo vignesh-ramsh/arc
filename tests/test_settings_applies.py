@@ -50,15 +50,15 @@ class TestDeclaring:
 
     def test_an_unknown_label_and_two_that_disagree_are_refused(self, manager):
         with pytest.raises(SettingsError, match="one of live, restart, deploy"):
-            manager.declare("shop_pool", applies="later")
-        manager.declare("shop_pool", applies="restart")
-        manager.declare("shop_pool", applies="restart")  # the same again is fine
+            manager.declare("shop_pool", type=str, applies="later")
+        manager.declare("shop_pool", type=str, applies="restart")
+        manager.declare("shop_pool", type=str, applies="restart")  # the same again is fine
         with pytest.raises(SettingsError, match="already declared with applies='restart'"):
-            manager.declare("shop_pool", applies="live")
+            manager.declare("shop_pool", type=str, applies="live")
 
     def test_the_listing_says_when_a_change_is_used(self, manager):
         manager.declare("shop_pool", type=int, default=3, applies="restart")
-        manager.declare("shop_url", applies="deploy")
+        manager.declare("shop_url", type=str, applies="deploy")
         manager.set("shop_note", "a key nobody declares")
         listing = manager.list_all()
         assert listing["shop_pool"]["applies"] == "restart"
@@ -67,8 +67,8 @@ class TestDeclaring:
 
     def test_the_labels_reach_a_process_that_did_not_boot_and_move_no_updated_at(self, manager, arc_dir):
         manager.declare("shop_pool", type=int, default=3, doc="Pool size.", applies="restart")
-        manager.declare("shop_url", doc="Where it is.", applies="deploy")
-        manager.declare("shop_banner", doc="Text on top.")
+        manager.declare("shop_url", type=str, doc="Where it is.", applies="deploy")
+        manager.declare("shop_banner", type=str, doc="Text on top.")
         manager.sync_descriptions()
         stamps = arc.store.all_stamps(manager._conn)
         assert manager.sync_applies() == 3
@@ -103,7 +103,7 @@ class TestServingFromMemory:
         assert manager.refresh() == [] and manager.saved_for_restart() == ["shop_pool"]
 
     def test_a_restart_secret_keeps_its_value_too(self, manager, arc_dir):
-        manager.declare("shop_dsn", secret=True, applies="restart")
+        manager.declare("shop_dsn", type=str, secret=True, applies="restart")
         manager.set("shop_dsn", "postgres://old", secret=True)
         manager.serve_from_memory()
         in_another_process(arc_dir, "m.set('shop_dsn', 'postgres://new', secret=True)")
@@ -112,8 +112,8 @@ class TestServingFromMemory:
         assert manager.saved_for_restart() == ["shop_dsn"]
 
     def test_live_and_deploy_settings_are_in_use_at_once(self, manager, arc_dir):
-        manager.declare("shop_url", applies="deploy")
-        manager.declare("shop_banner")
+        manager.declare("shop_url", type=str, applies="deploy")
+        manager.declare("shop_banner", type=str)
         manager.serve_from_memory()
         in_another_process(arc_dir, "m.set('shop_url', 'a'); m.set('shop_banner', 'b')")
         assert manager.refresh() == ["shop_banner", "shop_url"]
@@ -131,7 +131,7 @@ class TestServingFromMemory:
 class TestWaitingForRestart:
     def test_only_a_changed_restart_setting_waits_and_an_undo_ends_it(self, manager, arc_dir, project, registered):
         manager.declare("shop_pool", type=int, default=3, applies="restart")
-        manager.declare("shop_banner")
+        manager.declare("shop_banner", type=str)
         manager.serve_from_memory()
         registered(manager)
         cli = SettingsManager(arc_dir)
@@ -147,7 +147,7 @@ class TestWaitingForRestart:
         assert list(cli.waiting_for_restart(project)) == ["shop_pool"]
 
     def test_a_secret_saved_again_waits_as_it_is_told_apart_only_by_when(self, manager, arc_dir, project, registered):
-        manager.declare("shop_dsn", secret=True, applies="restart")
+        manager.declare("shop_dsn", type=str, secret=True, applies="restart")
         manager.set("shop_dsn", "postgres://a", secret=True)
         manager.serve_from_memory()
         registered(manager)
@@ -157,8 +157,8 @@ class TestWaitingForRestart:
         assert list(cli.waiting_for_restart(project)) == ["shop_dsn"]
 
     def test_the_registry_holds_no_value(self, manager, project, registered):
-        manager.declare("shop_pool", applies="restart")
-        manager.declare("shop_dsn", secret=True, applies="restart")
+        manager.declare("shop_pool", type=str, applies="restart")
+        manager.declare("shop_dsn", type=str, secret=True, applies="restart")
         manager.set("shop_pool", "value-in-the-store")
         manager.set("shop_dsn", "postgres://user:hunter2@db", secret=True)
         manager.serve_from_memory()
@@ -167,7 +167,7 @@ class TestWaitingForRestart:
         assert "value-in-the-store" not in text and "hunter2" not in text
 
     def test_a_process_that_recorded_nothing_is_left_out(self, manager, arc_dir, project):
-        manager.declare("shop_pool", applies="restart")
+        manager.declare("shop_pool", type=str, applies="restart")
         arc.events.register_process(project, role="old-worker")  # started before processes recorded this
         try:
             SettingsManager(arc_dir).set("shop_pool", "1")

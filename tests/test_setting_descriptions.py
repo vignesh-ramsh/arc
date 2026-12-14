@@ -56,6 +56,7 @@ FINAL_COLUMNS = [
     ("description_at", "TEXT", 0, None, 0),
     ("type", "TEXT", 0, None, 0),
     ("applies", "TEXT", 0, None, 0),
+    ("checked", "INTEGER", 1, "0", 0),
 ]
 
 
@@ -166,7 +167,7 @@ class TestTheWindowsBetweenReadingAndWriting:
     def test_an_edit_saved_between_the_copy_reading_and_writing_is_not_overwritten(
         self, mgr: SettingsManager
     ):
-        mgr.declare("greeting", doc="old words")
+        mgr.declare("greeting", type=str, doc="old words")
         mgr.sync_descriptions()
         mgr.set_description(
             "greeting", "my words", by="a@example.com"
@@ -189,7 +190,7 @@ class TestCopyingTheCodesDescriptions:
     def test_a_declared_key_that_was_never_set_gets_a_row_with_its_description_and_no_value(
         self, mgr: SettingsManager
     ):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         assert mgr.sync_descriptions() == 1
         assert row(mgr, "greeting") == (
             None,
@@ -208,7 +209,7 @@ class TestCopyingTheCodesDescriptions:
         assert mgr.delete("limit") is False  # nothing was ever set, so there is nothing to clear
 
     def test_a_second_copy_writes_nothing(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         before = mgr._conn.total_changes
         assert mgr.sync_descriptions() == 0
@@ -217,7 +218,7 @@ class TestCopyingTheCodesDescriptions:
     def test_a_second_copy_runs_no_statement_that_could_write(self, mgr: SettingsManager):
         # total_changes cannot see an empty INSERT/UPDATE or a COMMIT, yet each of those takes the write lock
         # that every other process starting at the same moment is waiting for. Only the SQL itself shows them.
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         statements: list[str] = []
         mgr._conn.set_trace_callback(statements.append)
@@ -229,7 +230,7 @@ class TestCopyingTheCodesDescriptions:
         assert all(sql.lstrip().upper().startswith("SELECT") for sql in statements), statements
 
     def test_it_never_disturbs_the_read_caches(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         epoch = store.write_epoch()
         mgr.sync_descriptions()
         mgr.set_description("greeting", "Changed by an administrator.", by="a@example.com")
@@ -238,23 +239,23 @@ class TestCopyingTheCodesDescriptions:
     def test_a_better_description_in_the_code_reaches_a_key_nobody_edited(
         self, mgr: SettingsManager
     ):
-        mgr.declare("greeting", doc="old words")
+        mgr.declare("greeting", type=str, doc="old words")
         mgr.sync_descriptions()
-        mgr.declare("greeting", doc="new words")
+        mgr.declare("greeting", type=str, doc="new words")
         assert mgr.sync_descriptions() == 1
         assert row(mgr, "greeting")[2] == "new words"
 
     def test_but_not_one_an_administrator_has_edited(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="old words")
+        mgr.declare("greeting", type=str, doc="old words")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "my words", by="a@example.com")
-        mgr.declare("greeting", doc="new words")
+        mgr.declare("greeting", type=str, doc="new words")
         assert mgr.sync_descriptions() == 0
         assert row(mgr, "greeting")[2] == "my words"
 
     def test_a_key_with_a_value_keeps_it(self, mgr: SettingsManager):
         mgr.set("greeting", "hello", updated_by="cli")
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         assert mgr.get("greeting") == "hello"
         assert row(mgr, "greeting")[:3] == ("hello", 0, "Said when someone arrives.")
@@ -262,13 +263,13 @@ class TestCopyingTheCodesDescriptions:
     def test_a_declared_secret_gets_its_description_too_and_stays_a_secret(
         self, mgr: SettingsManager
     ):
-        mgr.declare("api_token", secret=True, doc="The token for the mail service.")
+        mgr.declare("api_token", type=str, secret=True, doc="The token for the mail service.")
         mgr.sync_descriptions()
         value, is_secret, description, *_ = row(mgr, "api_token")
         assert (value, is_secret, description) == (None, 1, "The token for the mail service.")
 
     def test_a_key_declared_without_a_description_is_left_out(self, mgr: SettingsManager):
-        mgr.declare("quiet")
+        mgr.declare("quiet", type=str)
         assert mgr.sync_descriptions() == 0
         assert row(mgr, "quiet") is None
 
@@ -276,7 +277,7 @@ class TestCopyingTheCodesDescriptions:
 # --------------------------------------------------------------------------- values and descriptions are separate
 class TestValuesAndDescriptionsAreSeparate:
     def test_setting_or_changing_a_value_leaves_the_description_alone(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "My words.", by="a@example.com")
         mgr.set("greeting", "hello", updated_by="b@example.com")
@@ -291,13 +292,13 @@ class TestValuesAndDescriptionsAreSeparate:
         )
 
     def test_a_secret_value_change_leaves_the_description_alone(self, mgr: SettingsManager):
-        mgr.declare("api_token", secret=True, doc="The token for the mail service.")
+        mgr.declare("api_token", type=str, secret=True, doc="The token for the mail service.")
         mgr.sync_descriptions()
         mgr.set("api_token", "s3cret", secret=True, updated_by="a@example.com")
         assert row(mgr, "api_token")[2] == "The token for the mail service."
 
     def test_editing_a_description_leaves_who_set_the_value_alone(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.set("greeting", "hello", updated_by="cli")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "My words.", by="a@example.com")
@@ -310,7 +311,7 @@ class TestClearingAValue:
     """`arc settings delete key` is how a value goes back to its default. It must not take the description with it."""
 
     def test_the_value_goes_the_description_stays(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "My words.", by="a@example.com")
         mgr.set("greeting", "hello")
@@ -319,7 +320,7 @@ class TestClearingAValue:
         assert row(mgr, "greeting")[:5] == (None, 0, "My words.", 1, "a@example.com")
 
     def test_clearing_it_twice_says_so(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         mgr.set("greeting", "hello")
         assert (mgr.delete("greeting"), mgr.delete("greeting")) == (True, False)
@@ -327,7 +328,7 @@ class TestClearingAValue:
     def test_a_secret_loses_its_value_but_stays_a_secret_with_its_description(
         self, mgr: SettingsManager
     ):
-        mgr.declare("api_token", secret=True, doc="The token for the mail service.")
+        mgr.declare("api_token", type=str, secret=True, doc="The token for the mail service.")
         mgr.sync_descriptions()
         mgr.set("api_token", "s3cret", secret=True)
         assert mgr.delete("api_token") is True
@@ -398,50 +399,50 @@ class TestASecretStaysASecret:
     ):
         """An earlier release declared it plain and its description was copied into a row; a later release
         declares it a secret. Leaving the row plain would stop the key being redacted."""
-        mgr.declare("api_token", doc="The token.")
+        mgr.declare("api_token", type=str, doc="The token.")
         mgr.sync_descriptions()
         assert mgr.is_secret("api_token") is False
-        mgr.declare("api_token", secret=True, doc="The token.")
+        mgr.declare("api_token", type=str, secret=True, doc="The token.")
         assert mgr.is_secret("api_token") is True
 
     def test_it_is_still_refused_when_a_plain_value_is_stored(self, mgr: SettingsManager):
         mgr.set("api_token", "visible")
         with pytest.raises(SettingsError):
-            mgr.declare("api_token", secret=True)
+            mgr.declare("api_token", type=str, secret=True)
 
 
 # --------------------------------------------------------------------------- editing
 class TestEditingADescription:
     def test_an_edit_is_kept_with_who_and_when(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "  My words.  ", by="a@example.com")
         description, edited, by, at = row(mgr, "greeting")[2:6]
         assert (description, edited, by) == ("My words.", 1, "a@example.com") and at
 
     def test_it_never_changes_the_code(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "My words.", by="a@example.com")
         assert mgr._declared_specs["greeting"].doc == "Said when someone arrives."
         assert mgr.list_all()["greeting"]["code_doc"] == "Said when someone arrives."
 
     def test_reset_brings_back_the_codes_text(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "My words.", by="a@example.com")
         mgr.reset_description("greeting")
         assert row(mgr, "greeting")[2:6] == ("Said when someone arrives.", 0, None, None)
 
     def test_a_secrets_description_can_be_edited_too(self, mgr: SettingsManager):
-        mgr.declare("api_token", secret=True, doc="The token.")
+        mgr.declare("api_token", type=str, secret=True, doc="The token.")
         mgr.sync_descriptions()
         mgr.set_description("api_token", "Ask finance for it.", by="a@example.com")
         assert mgr.list_all()["api_token"]["doc"] == "Ask finance for it."
         assert mgr.is_secret("api_token") is True
 
     def test_a_key_that_is_declared_but_not_yet_copied_can_be_edited(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.set_description("greeting", "My words.", by="a@example.com")
         assert mgr.list_all()["greeting"]["doc"] == "My words."
 
@@ -449,12 +450,12 @@ class TestEditingADescription:
     def test_an_empty_description_is_refused_with_a_hint_to_reset(
         self, mgr: SettingsManager, text: str
     ):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         with pytest.raises(SettingsError, match="reset"):
             mgr.set_description("greeting", text, by="a@example.com")
 
     def test_a_very_long_one_is_refused(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         with pytest.raises(SettingsError, match="2000"):
             mgr.set_description("greeting", "x" * 2001, by="a@example.com")
         mgr.set_description("greeting", "x" * 2000, by="a@example.com")
@@ -469,7 +470,7 @@ class TestEditingADescription:
 # --------------------------------------------------------------------------- what the admin page reads
 class TestListAll:
     def test_the_description_is_the_copy_in_the_store(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         entry = mgr.list_all()["greeting"]
         assert (
@@ -487,7 +488,7 @@ class TestListAll:
         )
 
     def test_an_edit_shows_as_edited_with_who_and_when(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         mgr.sync_descriptions()
         mgr.set_description("greeting", "My words.", by="a@example.com")
         entry = mgr.list_all()["greeting"]
@@ -499,7 +500,7 @@ class TestListAll:
         ) and entry["doc_at"]
 
     def test_before_the_first_copy_the_codes_text_is_shown(self, mgr: SettingsManager):
-        mgr.declare("greeting", doc="Said when someone arrives.")
+        mgr.declare("greeting", type=str, doc="Said when someone arrives.")
         assert mgr.list_all()["greeting"]["doc"] == "Said when someone arrives."
 
     def test_a_key_nobody_declared_and_nobody_described_has_an_empty_description(
@@ -510,7 +511,7 @@ class TestListAll:
         assert (entry["doc"], entry["code_doc"], entry["doc_edited"]) == ("", "", False)
 
     def test_the_value_of_a_secret_is_still_never_listed(self, mgr: SettingsManager):
-        mgr.declare("api_token", secret=True, doc="The token.")
+        mgr.declare("api_token", type=str, secret=True, doc="The token.")
         mgr.sync_descriptions()
         mgr.set("api_token", "s3cret", secret=True)
         assert mgr.list_all()["api_token"]["value"] is None

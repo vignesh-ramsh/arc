@@ -163,7 +163,7 @@ class TestRefusingWhatCannotBeGivenLater:
     def test_a_declared_key_counts_as_existing_even_before_it_has_a_value(
         self, mgr: SettingsManager
     ):
-        mgr.declare("restart_command", doc="The command.")
+        mgr.declare("restart_command", type=str, doc="The command.")
         with pytest.raises(SettingsError, match="already exists"):
             mgr.set("restart_command", "x", type="str", description="Mine.")
 

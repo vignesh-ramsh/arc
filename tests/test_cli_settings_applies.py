@@ -35,8 +35,8 @@ def labelled(project: Path) -> SettingsManager:
     """A store as a boot leaves it: the labels of three declared keys copied in."""
     m = SettingsManager(project / ".arc")
     m.declare("shop_pool", type=int, default=3, doc="Pool size.", applies="restart")
-    m.declare("shop_url", doc="Where it is.", applies="deploy")
-    m.declare("shop_banner", doc="Text on top.")
+    m.declare("shop_url", type=str, doc="Where it is.", applies="deploy")
+    m.declare("shop_banner", type=str, doc="Text on top.")
     m.sync_descriptions()
     m.sync_applies()
     return m
@@ -69,7 +69,7 @@ class TestSetAndDelete:
         assert "In use within a second" in out
 
     def test_a_key_nobody_declares_gets_no_promise(self, run, labelled):
-        _, out = run("set", "shop_unknown", "1")
+        _, out = run("set", "shop_unknown", "1", "--type", "int")
         assert "Set shop_unknown = 1" in out and "restart" not in out and "within a second" not in out
 
     def test_delete_says_it_too(self, run, labelled):

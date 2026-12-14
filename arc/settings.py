@@ -65,6 +65,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import tomlkit
@@ -234,6 +235,9 @@ class SettingSpec:
     doc: str
     operator_only: bool = False
     applies: str = "live"  # when a change is used: one of APPLIES
+    #: Looks at a value about to be stored and raises ValueError, saying what is wrong with it, if the code that
+    #: reads this key could not use it. Run by set(), so a value that would stop the next start never gets stored.
+    check: Callable[[str], Any] | None = None
 
 
 class SettingsManager:
@@ -674,6 +678,30 @@ class SettingsManager:
             _logger.warning("could not copy the settings labels into the store (%s: %s)", type(exc).__name__, exc)
             return 0
 
+    def sync_types(self) -> int:
+        """Copy every declared key's type and whether it has a format check into the store (store.sync_types,
+        store.sync_checked), so a process that has not booted the plugins - `arc settings set` from a shell - can
+        refuse a value of the wrong type and knows when it must boot to run a format check. Runs when ARC starts,
+        next to sync_applies; a store that can't be written is logged, not a reason to stop."""
+        try:
+            types = {key: spec.type.__name__ for key, spec in self._declared_specs.items() if spec.type is not None}
+            checked = {key: spec.check is not None for key, spec in self._declared_specs.items()}
+            return store.sync_types(self._conn, types) + store.sync_checked(self._conn, checked)
+        except sqlite3.Error as exc:
+            _logger.warning("could not copy the settings types into the store (%s: %s)", type(exc).__name__, exc)
+            return 0
+
+    def knows(self, key: str) -> bool:
+        """Whether `key` is declared by a plugin booted into this manager or has a row in the store."""
+        return key in self._declared_specs or store.key_exists(self._conn, key)
+
+    def has_stored_check(self, key: str) -> bool:
+        """Whether a booted process recorded a format check for `key` (see sync_types)."""
+        try:
+            return store.stored_checked(self._conn, key)
+        except sqlite3.Error:
+            return False
+
     def _after_write(self) -> None:
         """A write made through this manager is in use in this process at once, and reported by the next refresh().
         If reading back fails, the write itself still stands: the next refresh() loads it (the write moved the
@@ -732,6 +760,17 @@ class SettingsManager:
                 f"default ({default!r})."
             ) from exc
 
+    @staticmethod
+    def _check_format(key: str, value: str, spec: "SettingSpec | None") -> None:
+        """Refuse a value the key's declared `check` says its reader could not use."""
+        if spec is None or spec.check is None:
+            return
+        try:
+            spec.check(value)
+        except ValueError as exc:
+            message = str(exc)
+            raise SettingsError(message if key in message else f"'{key}': {message}") from exc
+
     def set(
         self,
         key: str,
@@ -758,12 +797,17 @@ class SettingsManager:
         if type is not None or description is not None:
             self._check_new_key(key, type, spec)
         new_description = None if description is None else self._clean_description(key, description)
-        if type is not None or (spec is None or spec.type is None):
-            # the type the value must be: the one being given, else the one stored; a declared type is checked
-            # when the value is read, as it always was
-            stored_type = type if type is not None else store.get_setting_typed(self._conn, key)[2]
-            if stored_type is not None:
-                self._check_value_is(key, value, stored_type)
+        self._check_format(key, value, spec)
+        # the type the value must be: the one being given, else the one the code declares, else the one stored (which
+        # boot copies from the code, so a process that has not booted the plugins checks it too)
+        if type is not None:
+            wanted = type
+        elif spec is not None and spec.type is not None:
+            wanted = spec.type.__name__
+        else:
+            wanted = store.get_setting_typed(self._conn, key)[2]
+        if wanted is not None:
+            self._check_value_is(key, value, wanted)
 
         # Cleared explicitly, not left to _drop_value_cache_if_stale():
         # PRAGMA data_version deliberately does NOT move for this
@@ -848,11 +892,15 @@ class SettingsManager:
         doc: str = "",
         operator_only: bool = False,
         applies: str | None = None,
+        check: Callable[[str], Any] | None = None,
     ) -> None:
         """
-        Declare a key's secret-ness (as before) and, optionally, its type/
+        Declare a key's secret-ness (as before), its type and, optionally, its
         default/doc (§1 P0) — called once per key from the owning plugin's
-        register(kernel), every boot.
+        register(kernel), every boot. `type` is required: it is what a value
+        written by `arc settings set` or the admin page is checked against,
+        in a process that has not booted the plugins as well as in one that
+        has (it is copied into the store at boot).
 
         `applies` says when a change is used (APPLIES; "When a change is
         used" in the module docstring): `live` (the default), `restart` for a
@@ -864,13 +912,23 @@ class SettingsManager:
         declare() (two call sites disagreeing about one key) is a hard
         error, same posture as the existing secret/plain collision below.
 
-        `type` must be one of int/float/bool/str. When set, `get(key)`
+        `check` is for a key whose value has a format `type` cannot say (a list of networks, a JSON object): a
+        function that takes the text about to be stored and raises ValueError, naming what is wrong, if the code
+        that reads the key would refuse it. set() runs it, so a bad value is refused when it is written instead of
+        stopping the next start. A value already stored is not checked here; the code that reads it still does.
+
+        `type` must be one of int/float/bool/str. `get(key)`
         returns the coerced value instead of a raw string, and the current
         persisted value (if any) is checked against it once at boot end
         (arc.runtime.boot -> validate_declared()) so a bad value fails at
         startup, not at whatever call happens to read it first.
         """
-        if type is not None and type not in _COERCIBLE_TYPES:
+        if type is None:
+            raise SettingsError(
+                f"declare('{key}'): a type is required (int, float, bool or str). It is what a value is checked "
+                f"against when it is written; a free-form text setting is type=str."
+            )
+        if type not in _COERCIBLE_TYPES:
             raise SettingsError(
                 f"declare('{key}', type={type!r}): only int/float/bool/str "
                 f"are supported settings types."
@@ -937,6 +995,7 @@ class SettingsManager:
             doc=doc,
             operator_only=operator_only,
             applies=applies or (previous.applies if previous is not None else "live"),
+            check=check or (previous.check if previous is not None else None),
         )
 
     def validate_declared(self) -> None:

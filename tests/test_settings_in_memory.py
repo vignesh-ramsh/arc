@@ -156,7 +156,7 @@ class TestServingFromMemory:
         doc["secrets"] = {"provider": "env"}
         (arc_dir / "arc.toml").write_text(tomlkit.dumps(doc))
         manager = SettingsManager(arc_dir)
-        manager.declare("shop_api_key", secret=True)
+        manager.declare("shop_api_key", type=str, secret=True)
         monkeypatch.setenv("ARC_SECRET_SHOP_API_KEY", "from-env")
         manager.serve_from_memory()
         assert manager.get("shop_api_key") == REDACTED

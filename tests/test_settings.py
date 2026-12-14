@@ -9,7 +9,15 @@ from pathlib import Path
 
 import pytest
 
+from arc import store
 from arc.settings import REDACTED, SettingsError, SettingsManager
+
+
+def hand_edit(mgr: SettingsManager, key: str, value: str) -> None:
+    """Put a value in the store the way an old release or a hand edit of the file would have: past set()'s own check.
+    What reading it and booting do with such a value is what these tests are about."""
+    store.set_plain(mgr._conn, key, value, "hand-edit")
+    mgr._value_cache.pop(key, None)
 
 
 @pytest.fixture
@@ -51,7 +59,7 @@ class TestSecrets:
     def test_declaring_secret_over_an_existing_plain_key_raises(self, mgr: SettingsManager):
         mgr.set("token", "plain-value")
         with pytest.raises(SettingsError):
-            mgr.declare("token", secret=True)
+            mgr.declare("token", type=str, secret=True)
 
 
 class TestTypedDeclareAndGet:
@@ -68,9 +76,17 @@ class TestTypedDeclareAndGet:
 
     def test_bad_int_value_raises_naming_the_key(self, mgr: SettingsManager):
         mgr.declare("pool_size", type=int, default=10)
-        mgr.set("pool_size", "not-a-number")
+        hand_edit(mgr, "pool_size", "not-a-number")
         with pytest.raises(SettingsError, match="pool_size"):
             mgr.get("pool_size")
+
+    def test_set_refuses_a_value_of_the_wrong_type_and_stores_nothing(self, mgr: SettingsManager):
+        mgr.declare("pool_size", type=int, default=10)
+        with pytest.raises(SettingsError, match="'pool_size' is a int setting: 'nine' is not a valid int"):
+            mgr.set("pool_size", "nine")
+        assert mgr.get("pool_size") == 10
+        mgr.set("pool_size", "12")
+        assert mgr.get("pool_size") == 12
 
     @pytest.mark.parametrize(
         "raw,expected",
@@ -94,7 +110,7 @@ class TestTypedDeclareAndGet:
 
     def test_bad_bool_value_raises(self, mgr: SettingsManager):
         mgr.declare("flag", type=bool, default=False)
-        mgr.set("flag", "maybe")
+        hand_edit(mgr, "flag", "maybe")
         with pytest.raises(SettingsError):
             mgr.get("flag")
 
@@ -154,24 +170,28 @@ class TestValidateDeclared:
 
     def test_one_bad_value_raises_naming_it(self, mgr: SettingsManager):
         mgr.declare("pool_size", type=int, default=10)
-        mgr.set("pool_size", "garbage")
+        hand_edit(mgr, "pool_size", "garbage")
         with pytest.raises(SettingsError, match="pool_size"):
             mgr.validate_declared()
 
     def test_multiple_bad_values_are_all_named_in_one_error(self, mgr: SettingsManager):
         mgr.declare("pool_size", type=int, default=10)
         mgr.declare("ratio", type=float, default=1.0)
-        mgr.set("pool_size", "garbage")
-        mgr.set("ratio", "also-garbage")
+        hand_edit(mgr, "pool_size", "garbage")
+        hand_edit(mgr, "ratio", "also-garbage")
         with pytest.raises(SettingsError) as exc_info:
             mgr.validate_declared()
         assert "pool_size" in str(exc_info.value)
         assert "ratio" in str(exc_info.value)
 
-    def test_untyped_declared_keys_are_never_validated(self, mgr: SettingsManager):
-        mgr.declare("url")  # no type= — plain declare, unchanged old behavior
+    def test_a_str_key_takes_any_text(self, mgr: SettingsManager):
+        mgr.declare("url", type=str)
         mgr.set("url", "not-checked-against-anything")
         mgr.validate_declared()  # must not raise
+
+    def test_declare_without_a_type_is_refused(self, mgr: SettingsManager):
+        with pytest.raises(SettingsError, match="a type is required"):
+            mgr.declare("url", doc="Where it is.")
 
 
 class TestListAll:
@@ -254,7 +274,7 @@ class TestSecretAccessAudit:
         assert mgr.access_log() == []
 
     def test_recording_access_to_a_secret_with_no_value_is_rejected(self, mgr: SettingsManager):
-        mgr.declare("never_set", secret=True)
+        mgr.declare("never_set", type=str, secret=True)
         with pytest.raises(SettingsError):
             mgr.record_secret_access("never_set", "admin@example.com")
         assert mgr.access_log() == []
@@ -275,17 +295,17 @@ class TestSecretAccessAudit:
 
 class TestSecretsOnDefault:
     def test_lists_declared_secrets_that_have_a_default_and_no_value(self, mgr: SettingsManager):
-        mgr.declare("jwt_key", secret=True, default="dev-only-key")
-        mgr.declare("zeta_key", secret=True, default="z")
+        mgr.declare("jwt_key", type=str, secret=True, default="dev-only-key")
+        mgr.declare("zeta_key", type=str, secret=True, default="z")
         assert mgr.secrets_on_default() == ["jwt_key", "zeta_key"]
 
     def test_a_stored_value_removes_it_from_the_list(self, mgr: SettingsManager):
-        mgr.declare("jwt_key", secret=True, default="dev-only-key")
+        mgr.declare("jwt_key", type=str, secret=True, default="dev-only-key")
         mgr.set("jwt_key", "real-secret", secret=True)
         assert mgr.secrets_on_default() == []
 
     def test_secret_without_a_default_is_not_listed(self, mgr: SettingsManager):
-        mgr.declare("api_token", secret=True)
+        mgr.declare("api_token", type=str, secret=True)
         assert mgr.secrets_on_default() == []
 
     def test_plain_key_with_a_default_is_not_listed(self, mgr: SettingsManager):

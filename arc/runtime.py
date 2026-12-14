@@ -206,6 +206,9 @@ def boot(
         # ...and when a change to each is used (live / restart / deploy), so `arc settings set` can say so
         # without booting the plugins. After the descriptions: it labels only rows that exist.
         settings_manager.sync_applies()
+        # ...and each key's type and format check, so `arc settings set` can refuse a value of the wrong type without
+        # booting the plugins, and knows which keys it must boot for. Also after the descriptions (rows must exist).
+        settings_manager.sync_types()
 
         missing_sdk = _errors.sentry_missing_notice(kernel)
         if missing_sdk:

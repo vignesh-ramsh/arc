@@ -58,7 +58,7 @@ class TestListHidesSecrets:
         assert "secret" not in output.replace("--secrets", "")
 
     def test_a_declared_but_unset_secret_is_not_listed_either(self, mgr):
-        mgr.declare("never_set_token", secret=True)
+        mgr.declare("never_set_token", type=str, secret=True)
         _, output = run("list")
         assert "never_set_token" not in output
 
@@ -80,13 +80,13 @@ class TestListSecrets:
         assert "A secret probe." in output
 
     def test_a_secret_with_no_value_yet_is_listed_too(self, mgr):
-        mgr.declare("never_set_token", secret=True)
+        mgr.declare("never_set_token", type=str, secret=True)
         _, output = run("list", "--secrets")
         assert "never_set_token" in output and "api_token" in output
 
     def test_a_declared_default_is_masked_like_the_value(self, mgr, monkeypatch):
         """A placeholder credential written in code is as good as a value; the listing does not print it."""
-        mgr.declare("csrf_key", secret=True, default="dev-placeholder-credential")
+        mgr.declare("csrf_key", type=str, secret=True, default="dev-placeholder-credential")
         monkeypatch.setattr(cli, "_settings_manager_that_knows_declared_keys", lambda root: (mgr, None))
         _, output = run("list", "--secrets")
         assert "csrf_key" in output and "dev-placeholder-credential" not in output
@@ -156,7 +156,7 @@ class TestRevealIsRecorded:
         assert mgr.access_log() == []
 
     def test_an_unset_secret_is_an_error_and_records_nothing(self, mgr):
-        mgr.declare("never_set_token", secret=True)
+        mgr.declare("never_set_token", type=str, secret=True)
         result, _ = run("get", "never_set_token", "--reveal")
         assert result.exit_code == 1
         assert mgr.access_log() == []

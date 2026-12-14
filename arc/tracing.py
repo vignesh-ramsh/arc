@@ -147,6 +147,7 @@ def declare(kernel: Any) -> None:
     kernel.settings.declare(
         OTLP_ENDPOINT_KEY,
         default="",
+        type=str,
         doc="The address of the OpenTelemetry collector that receives traces, for example "
         "`http://localhost:4318/v1/traces`. If empty (the default), tracing is completely off and nothing "
         "extra runs. Restart to apply.",

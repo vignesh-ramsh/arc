@@ -66,7 +66,7 @@ class TestKnownProviders:
             read_secrets_provider(project / ".arc" / "arc.toml")
 
     def test_a_secret_cannot_be_stored_or_read_under_an_unknown_provider(self, project, mgr):
-        mgr.declare("api_token", secret=True)
+        mgr.declare("api_token", type=str, secret=True)
         set_provider(project, "keyring")
         with pytest.raises(SettingsError):
             mgr.set("api_token", "x", secret=True)
@@ -128,7 +128,7 @@ class TestEnvironmentProvider:
     @pytest.fixture
     def env_mgr(self, project, mgr):
         set_provider(project, "env")
-        mgr.declare("api_token", secret=True, doc="a token")
+        mgr.declare("api_token", type=str, secret=True, doc="a token")
         return mgr
 
     def test_the_variable_name_is_derived_from_the_key(self):
@@ -145,8 +145,8 @@ class TestEnvironmentProvider:
 
     def test_an_unset_secret_is_none_or_its_declared_default(self, project, mgr, monkeypatch):
         set_provider(project, "env")
-        mgr.declare("no_default", secret=True)
-        mgr.declare("with_default", secret=True, default="dev-placeholder")
+        mgr.declare("no_default", type=str, secret=True)
+        mgr.declare("with_default", type=str, secret=True, default="dev-placeholder")
         assert mgr.get("no_default", reveal=True) is None and mgr.get("no_default") is None
         assert mgr.get("with_default", reveal=True) == "dev-placeholder"
 
@@ -179,7 +179,7 @@ class TestEnvironmentProvider:
         assert env_mgr.get("plain_key") == "plain value"
 
     def test_a_value_in_the_local_file_is_ignored_until_the_provider_is_switched_back(self, project, mgr, monkeypatch):
-        mgr.declare("api_token", secret=True)
+        mgr.declare("api_token", type=str, secret=True)
         mgr.set("api_token", "stored-locally", secret=True)
         assert mgr.get("api_token", reveal=True) == "stored-locally"
         set_provider(project, "env")
@@ -192,7 +192,7 @@ class TestEnvironmentProvider:
 
     def test_secrets_left_on_a_placeholder_are_reported_from_the_environment_too(self, project, mgr, monkeypatch):
         set_provider(project, "env")
-        mgr.declare("with_default", secret=True, default="dev-placeholder")
+        mgr.declare("with_default", type=str, secret=True, default="dev-placeholder")
         assert mgr.secrets_on_default() == ["with_default"]
         monkeypatch.setenv("ARC_SECRET_WITH_DEFAULT", "real")
         assert mgr.secrets_on_default() == []
@@ -207,7 +207,7 @@ class TestEnvironmentProvider:
         assert "" not in values and "visible" not in values
 
     def test_the_values_stored_locally_are_still_scrubbed_after_switching(self, project, mgr):
-        mgr.declare("api_token", secret=True)
+        mgr.declare("api_token", type=str, secret=True)
         mgr.set("api_token", "old-local-value", secret=True)
         set_provider(project, "env")
         assert "old-local-value" in mgr.secret_values_for_redaction()

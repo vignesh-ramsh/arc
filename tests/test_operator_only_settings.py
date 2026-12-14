@@ -19,7 +19,7 @@ from arc.settings import OperatorOnlyError, SettingsError, SettingsManager
 @pytest.fixture
 def mgr(project: Path) -> SettingsManager:
     manager = SettingsManager(project / ".arc")
-    manager.declare("dangerous", doc="Runs things.", operator_only=True)
+    manager.declare("dangerous", type=str, doc="Runs things.", operator_only=True)
     manager.declare("harmless", doc="Just a number.", type=int, default=3)
     return manager
 

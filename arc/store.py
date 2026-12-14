@@ -89,9 +89,12 @@ CREATE TABLE IF NOT EXISTS broadcast (
 #: `description` is the text shown on the admin Settings page: the code's text copied in at boot, or what an
 #: administrator wrote (`description_edited` = 1, by `description_by` at `description_at`). Kept next to the
 #: value it describes, but independent of it: a value change never touches them, and clearing a value keeps them.
-#: `type` is the type (`str`, `int`, `float`, `bool`) given to a key added by hand from the admin page, which
-#: no code declares one for; a type the code declares always wins over it. It is set when the key is created and
-#: never changed afterwards.
+#: `type` is the type (`str`, `int`, `float`, `bool`) of the key's value: the one the code declares (copied in at
+#: boot, see sync_types, so a process that has not booted the plugins can still check a value), or the one a key
+#: added by hand was given, which nothing declares. A type the code declares always wins over a stored one. A key
+#: added by hand keeps the type it was created with.
+#: `checked` is 1 for a key whose code declares a format check on its value (a list of networks, a JSON object):
+#: only a booted process can run it, so `arc settings set` boots the project for such a key and for no other.
 _ADDED_COLUMNS = (
     ("description", "TEXT"),
     ("description_edited", "INTEGER NOT NULL DEFAULT 0"),
@@ -99,6 +102,7 @@ _ADDED_COLUMNS = (
     ("description_at", "TEXT"),
     ("type", "TEXT"),
     ("applies", "TEXT"),  # when a change is used: live / restart / deploy, as declared (sync_applies)
+    ("checked", "INTEGER NOT NULL DEFAULT 0"),  # 1: the code declares a format check for this key (sync_checked)
 )
 
 #: The types a key added by hand may be given: the same closed set `declare(type=...)` accepts.
@@ -387,6 +391,41 @@ def sync_applies(conn: sqlite3.Connection, labels: dict[str, str]) -> int:
     conn.executemany("UPDATE setting SET applies = ? WHERE key = ?", changed)
     conn.commit()
     return len(changed)
+
+
+def sync_types(conn: sqlite3.Connection, types: dict[str, str]) -> int:
+    """Copy each declared key's type name into its row, so a process that has not booted the plugins can refuse a
+    value of the wrong type. Like sync_applies: only rows that exist and whose type differs, no value and no
+    `updated_at` touched, and no write at all when nothing differs. Returns how many rows it wrote."""
+    if not types:
+        return 0
+    have = dict(conn.execute("SELECT key, type FROM setting"))
+    changed = [(name, key) for key, name in types.items() if key in have and have[key] != name]
+    if not changed:
+        return 0
+    conn.executemany("UPDATE setting SET type = ? WHERE key = ?", changed)
+    conn.commit()
+    return len(changed)
+
+
+def sync_checked(conn: sqlite3.Connection, checked: dict[str, bool]) -> int:
+    """Copy whether each declared key has a format check into its row (the `checked` column), the way sync_types
+    copies the type. Returns how many rows it wrote; with nothing to change it executes no write at all."""
+    if not checked:
+        return 0
+    have = dict(conn.execute("SELECT key, checked FROM setting"))
+    changed = [(1 if flag else 0, key) for key, flag in checked.items() if key in have and bool(have[key]) != flag]
+    if not changed:
+        return 0
+    conn.executemany("UPDATE setting SET checked = ? WHERE key = ?", changed)
+    conn.commit()
+    return len(changed)
+
+
+def stored_checked(conn: sqlite3.Connection, key: str) -> bool:
+    """Whether a booted process recorded a format check for `key` (False for a key it never saw)."""
+    row = conn.execute("SELECT checked FROM setting WHERE key = ?", (key,)).fetchone()
+    return bool(row and row[0])
 
 
 def stored_applies(conn: sqlite3.Connection, key: str) -> str | None:

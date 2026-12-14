@@ -115,6 +115,7 @@ def declare(kernel: Any) -> None:
     kernel.settings.declare(
         DSN_KEY,
         secret=True,
+        type=str,
         doc="The address (DSN) of the Sentry or GlitchTip project that errors should be sent to. It needs the "
         "`sentry-sdk` package (`uv add sentry-sdk`). If empty, errors are only counted and written to "
         "`logs/errors.jsonl`. Restart to apply.",
@@ -123,6 +124,7 @@ def declare(kernel: Any) -> None:
     kernel.settings.declare(
         ENVIRONMENT_KEY,
         default=DEFAULT_ENVIRONMENT,
+        type=str,
         doc="The environment name errors are filed under in the error tracker, such as `production` or `staging`. "
         "The default is `production`.",
         applies="restart",

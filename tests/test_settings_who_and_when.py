@@ -47,12 +47,12 @@ class TestEveryTerminalPathRecordsIt:
         monkeypatch.chdir(project)
 
     def test_arc_settings_set(self, project):
-        assert CliRunner().invoke(cli.app, ["settings", "set", "k", "v"]).exit_code == 0
+        assert CliRunner().invoke(cli.app, ["settings", "set", "k", "v", "--type", "str"]).exit_code == 0
         by, at = who_when(project, "k")
         assert by == "cli:vignesh" and at
 
     def test_arc_settings_set_secret(self, project):
-        assert CliRunner().invoke(cli.app, ["settings", "set", "s", "v", "--secret"]).exit_code == 0
+        assert CliRunner().invoke(cli.app, ["settings", "set", "s", "v", "--secret", "--type", "str"]).exit_code == 0
         assert who_when(project, "s", "secret")[0] == "cli:vignesh"
 
     def test_arc_set_maintenance(self, project):

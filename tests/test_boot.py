@@ -162,7 +162,7 @@ class TestBootValidatesTypedSettings:
 class TestBootWarnsAboutSecretsOnDefault:
     @staticmethod
     def _register(kernel):
-        kernel.settings.declare("widget_key", secret=True, default="dev-placeholder")
+        kernel.settings.declare("widget_key", type=str, secret=True, default="dev-placeholder")
         kernel.export("widget", object())
 
     def _advisories(self, kernel) -> list[str]:
