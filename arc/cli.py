@@ -283,7 +283,7 @@ def init(
     # --- plugins.lock skeleton --------------------------------------------
     lock_path = arc_dir / "plugins.lock"
     if not lock_path.exists():
-        registry.save_lock(lock_path, registry.load_lock(lock_path))
+        registry.save_lock(lock_path, _load_lock(lock_path))
         console.print(f"[green]Created empty {lock_path}[/green]")
 
     # --- .gitignore --------------------------------------------------------
@@ -438,7 +438,7 @@ def install(
 
     manifest = registry.read_manifest(manifest_path)
     lock_path = root / ".arc" / "plugins.lock"
-    lock_doc = registry.load_lock(lock_path)
+    lock_doc = _load_lock(lock_path)
     lock_doc = registry.merge_manifests_into_lock(lock_doc, [manifest])
     registry.save_lock(lock_path, lock_doc)
 
@@ -808,7 +808,7 @@ def new_plugin(
 
     manifest = registry.read_manifest(target / "plugin.toml")
     lock_path = root / ".arc" / "plugins.lock"
-    lock_doc = registry.load_lock(lock_path)
+    lock_doc = _load_lock(lock_path)
     lock_doc = registry.merge_manifests_into_lock(lock_doc, [manifest])
     registry.save_lock(lock_path, lock_doc)
 
@@ -886,7 +886,7 @@ def build(
         console.print("[yellow]No plugins found under plugins/ — nothing to build.[/yellow]")
         to_refresh: list[registry.PluginManifest] = []
     else:
-        lock_plugins = registry.load_lock(lock_path).get("plugins", {}) or {}
+        lock_plugins = _load_lock(lock_path).get("plugins", {}) or {}
 
         def _is_enabled(name: str) -> bool:
             # Not yet in the lock at all == a brand-new plugin THIS build is
@@ -929,7 +929,7 @@ def build(
     run(["uv", "sync", "--all-packages"], cwd=root)
 
     if to_refresh:
-        lock_doc = registry.load_lock(lock_path)
+        lock_doc = _load_lock(lock_path)
         lock_doc = registry.merge_manifests_into_lock(lock_doc, to_refresh)
         registry.save_lock(lock_path, lock_doc)
         console.print(
@@ -1020,7 +1020,7 @@ def update(
     process does on its own."""
     root = find_project_root()
 
-    lock_doc = registry.load_lock(root / ".arc" / "plugins.lock")
+    lock_doc = _load_lock(root / ".arc" / "plugins.lock")
     enabled_plugins = [name for name, entry in registry.list_plugins(lock_doc) if entry.get("enabled", True)]
 
     if plugin:
@@ -1726,7 +1726,7 @@ def _discover_queues(mgr: SettingsManager) -> list[str]:
 
 def _capability_enabled(root: Path, capability: str) -> bool:
     """Is a plugin providing `capability` installed and enabled in this project (plugins.lock)?"""
-    plugins = registry.load_lock(root / ".arc" / "plugins.lock").get("plugins", {})
+    plugins = _load_lock(root / ".arc" / "plugins.lock").get("plugins", {})
     return any(p.get("capability") == capability and p.get("enabled", True) for p in plugins.values())
 
 
@@ -2611,6 +2611,16 @@ def _restart_argv(command: str) -> list[str]:
     return argv
 
 
+def _load_lock(lock_path: Path):
+    """registry.load_lock for a command: a plugins.lock that cannot be read is said in words, with the way to rebuild
+    it, and the command stops with exit code 1, not a traceback."""
+    try:
+        return registry.load_lock(lock_path)
+    except registry.RegistryError as exc:
+        err_console.print(str(exc))
+        raise typer.Exit(code=1)
+
+
 def _run_restart_command(root: Path, *, required: bool = True) -> int:
     """Runs the `restart_command` setting - directly, not through a shell (see
     _restart_argv) - and returns its exit code. Never raises typer.Exit itself — both `arc restart` and `arc
@@ -3273,7 +3283,7 @@ def plugin_enable(
     names = list(dict.fromkeys(names))
     root = find_project_root()
     lock_path = root / ".arc" / "plugins.lock"
-    lock_doc = registry.load_lock(lock_path)
+    lock_doc = _load_lock(lock_path)
     _refuse_unknown_plugins(lock_doc, names)
 
     already = [name for name in names if lock_doc["plugins"][name].get("enabled", True)]
@@ -3330,7 +3340,7 @@ def plugin_disable(
     names = list(dict.fromkeys(names))
     root = find_project_root()
     lock_path = root / ".arc" / "plugins.lock"
-    lock_doc = registry.load_lock(lock_path)
+    lock_doc = _load_lock(lock_path)
     _refuse_unknown_plugins(lock_doc, names)
 
     if wipe:
@@ -3417,7 +3427,7 @@ def plugin_list() -> None:
     """Show every plugin known to plugins.lock and its enabled/disabled state."""
     root = find_project_root()
     lock_path = root / ".arc" / "plugins.lock"
-    lock_doc = registry.load_lock(lock_path)
+    lock_doc = _load_lock(lock_path)
     entries = registry.list_plugins(lock_doc)
 
     if not entries:

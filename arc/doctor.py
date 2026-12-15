@@ -50,7 +50,7 @@ from rich.table import Table
 
 from . import permissions, resolver, settings as arc_settings
 from .kernel import ArcAdvisory
-from .registry import load_lock
+from .registry import RegistryError, load_lock
 from .runtime import BootError, find_project_root
 
 console = Console()
@@ -108,10 +108,10 @@ def doctor(
         _fail(str(exc), as_json)
         return
 
-    lock_doc = load_lock(root / ".arc" / "plugins.lock")
     try:
+        lock_doc = load_lock(root / ".arc" / "plugins.lock")
         plan = resolver.resolve(root, lock_doc=lock_doc)
-    except resolver.ResolutionError as exc:
+    except (RegistryError, resolver.ResolutionError) as exc:
         _fail(str(exc), as_json)
         return
 

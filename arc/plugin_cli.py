@@ -65,7 +65,10 @@ def mount_plugin_clis(app: typer.Typer) -> None:
     if not lock_path.exists():
         return
 
-    lock_doc = registry.load_lock(lock_path)
+    try:
+        lock_doc = registry.load_lock(lock_path)
+    except registry.RegistryError:
+        return  # `arc` itself says what is wrong with the lock when a command reads it; here it only adds commands
     known_plugin_names = {name for name, _entry in registry.list_plugins(lock_doc)}
     mounted: set[str] = set()
 

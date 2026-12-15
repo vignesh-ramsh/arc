@@ -36,7 +36,9 @@ duplicating the logic.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -262,15 +264,46 @@ def validate_requires(
 
 
 def load_lock(lock_path: Path) -> tomlkit.TOMLDocument:
+    """The project's plugins.lock; an empty one when there is no file. A file that cannot be read as the lock raises
+    RegistryError saying what is wrong and how to put it right, not a bare parser error: it is read at every start."""
     if not lock_path.exists():
         doc = tomlkit.document()
         doc["plugins"] = tomlkit.table()
         return doc
-    return tomlkit.parse(lock_path.read_text())
+    try:
+        doc = tomlkit.parse(lock_path.read_text())
+    except (tomlkit.exceptions.ParseError, UnicodeDecodeError) as exc:
+        raise RegistryError(_broken_lock_message(lock_path, str(exc))) from exc
+    plugins = doc.get("plugins")
+    if plugins is not None and not hasattr(plugins, "items"):
+        raise RegistryError(_broken_lock_message(lock_path, "`plugins` is not a table of plugin entries"))
+    return doc
+
+
+def _broken_lock_message(lock_path: Path, detail: str) -> str:
+    return (
+        f"{lock_path} cannot be read: {detail}. It records which plugins are installed and enabled, and is "
+        f"written again by `arc build`. To rebuild it, move the file aside (`mv .arc/plugins.lock .arc/plugins.lock.broken` in the project folder) and "
+        f"run `arc build`: every plugin found under plugins/ is added back, enabled. If you had turned some off, "
+        f"run `arc plugin disable <name>` for each; the old file's `enabled = false` lines show which."
+    )
 
 
 def save_lock(lock_path: Path, doc: tomlkit.TOMLDocument) -> None:
-    lock_path.write_text(tomlkit.dumps(doc))
+    """Write the lock so that a crash or a full disk leaves the old file or the new one, never half of either: the
+    text goes to a file beside it, is flushed to disk, and replaces the lock in one step."""
+    tmp = lock_path.with_name(lock_path.name + ".tmp")
+    try:
+        with open(tmp, "w") as handle:
+            handle.write(tomlkit.dumps(doc))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if lock_path.exists():
+            shutil.copymode(lock_path, tmp)
+        os.replace(tmp, lock_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def merge_manifests_into_lock(

@@ -39,7 +39,7 @@ from typing import Any, Coroutine, Iterable
 
 from . import _state
 from .kernel import ArcAdvisory, Kernel, KernelError
-from .registry import load_lock
+from .registry import RegistryError, load_lock
 from .resolver import PluginSpec, discover_entry_points, resolve
 from .settings import SettingsError, SettingsManager
 
@@ -111,7 +111,10 @@ def boot(
                     "pass boot(project_root=...), or set $ARC_PROJECT_ROOT."
                 )
 
-        lock_doc = load_lock(root / ".arc" / "plugins.lock")
+        try:
+            lock_doc = load_lock(root / ".arc" / "plugins.lock")
+        except RegistryError as exc:
+            raise BootError(str(exc)) from exc
         eps = tuple(entry_points) if entry_points is not None else discover_entry_points()
         plan = resolve(root, lock_doc=lock_doc, entry_points=eps)
 
