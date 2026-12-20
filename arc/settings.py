@@ -57,10 +57,12 @@ in which processes. A `deploy` setting is read only by `arc deploy` (and
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import logging
 import os
 import re
+import socket
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -99,10 +101,31 @@ def env_secret_name(key: str) -> str:
     return ENV_SECRET_PREFIX + re.sub(r"[^A-Za-z0-9]", "_", key).upper()
 
 def cli_actor() -> str:
-    """Who to record as `updated_by` for a setting written from a terminal: `cli:<os user>`. There is
-    no signed-in identity at a shell, so the operating-system user stands in. The admin console
-    records the signed-in user's e-mail instead."""
-    return f"cli:{os.environ.get('USER') or 'unknown'}"
+    """Who to record for anything written from a terminal: `cli:<os user>@<host>`. There is no
+    signed-in identity at a shell, so the operating-system user and machine stand in. The admin
+    console records the signed-in user's e-mail instead."""
+    user = os.environ.get("USER")
+    if not user:
+        try:
+            user = getpass.getuser()
+        except Exception:  # noqa: BLE001 - no user database entry (some containers)
+            user = "unknown"
+    return f"cli:{user}@{socket.gethostname() or 'unknown'}"
+
+
+# Who this whole process acts for when no request or job says otherwise. The `arc` CLI sets it to
+# cli_actor() before running any command; a web worker never sets it. relay records it as
+# created_by / updated_by for a write made with no signed-in user behind it.
+_process_actor: str | None = None
+
+
+def set_process_actor(actor: str | None) -> None:
+    global _process_actor
+    _process_actor = actor
+
+
+def process_actor() -> str | None:
+    return _process_actor
 
 
 # Types a declare()'d setting may coerce to. Kept small and closed rather

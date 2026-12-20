@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import socket
 import pytest
 from rich.console import Console
 from typer.testing import CliRunner
@@ -136,7 +137,7 @@ class TestRevealIsRecorded:
         result, output = run("get", "api_token", "--reveal")
         assert result.exit_code == 0 and SECRET_VALUE in output
         (row,) = mgr.access_log()
-        assert (row["key"], row["accessed_by"]) == ("api_token", "cli:tester")
+        assert (row["key"], row["accessed_by"]) == ("api_token", f"cli:tester@{socket.gethostname()}")
         assert row["accessed_at"]
 
     def test_each_reveal_is_its_own_row(self, mgr):
@@ -147,7 +148,7 @@ class TestRevealIsRecorded:
     def test_the_log_is_read_back_with_access_log(self, mgr):
         run("get", "api_token", "--reveal")
         result, output = run("access-log")
-        assert result.exit_code == 0 and "api_token" in output and "cli:tester" in output
+        assert result.exit_code == 0 and "api_token" in output and f"cli:tester@{socket.gethostname()}" in output
         assert SECRET_VALUE not in output
 
     def test_a_plain_setting_needs_no_reveal_and_records_nothing(self, mgr):

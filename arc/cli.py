@@ -60,12 +60,19 @@ from .healthcmd import health as _health_command
 from .masterkeycmd import app as _master_key_app, choose_master_key
 from .plugin_cli import mount_plugin_clis
 from .secrets import SecretsError
-from .settings import REDACTED, SettingsError, SettingsManager, cli_actor
+from .settings import REDACTED, SettingsError, SettingsManager, cli_actor, set_process_actor
 from .status import status as _status_command
 from .stubs import stubs as _stubs_command
 from .supervision import Supervisor
 
 app = typer.Typer(name="arc", help="ARC kernel CLI", no_args_is_help=True)
+
+
+@app.callback()
+def _record_cli_actor() -> None:
+    """Every write made by an `arc ...` command (a plugin's own subcommands and routines included) is
+    recorded as cli:<os user>@<host> unless a job it runs says otherwise."""
+    set_process_actor(cli_actor())
 settings_app = typer.Typer(help="Get, set, or delete a setting.", no_args_is_help=True)
 plugin_app = typer.Typer(help="Enable, disable, or list plugins.", no_args_is_help=True)
 deploy_app = typer.Typer(
