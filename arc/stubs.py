@@ -303,7 +303,8 @@ def _relay_stub_source(kernel: Kernel) -> str | None:
             "save",
             lambda t: (
                 f"async def save(self, table: Literal[{t!r}], data: _Row_{t}, *, "
-                f"match_on: Sequence[_Fields_{t}] | None = ..., allow_insert: bool = ..., "
+                f"match_on: Sequence[_Fields_{t}] | None = ..., output: Sequence[_Fields_{t}] | None = ..., "
+                f"allow_insert: bool = ..., "
                 f"allow_update: bool = ..., by: str | None = ..., new_transaction: bool = ..., "
                 f"skip_hooks: bool = ..., skip_validate: bool = ..., "
                 f"skip_before_save: bool = ..., skip_after_save: bool = ..., "
@@ -314,12 +315,13 @@ def _relay_stub_source(kernel: Kernel) -> str | None:
             "save_many",
             lambda t: (
                 f"async def save_many(self, table: Literal[{t!r}], rows: Sequence[_Row_{t}], *, "
-                f"match_on: Sequence[_Fields_{t}] | None = ..., allow_insert: bool = ..., "
+                f"match_on: Sequence[_Fields_{t}] | None = ..., output: Sequence[_Fields_{t}] | None = ..., "
+                f"allow_insert: bool = ..., "
                 f"allow_update: bool = ..., by: str | None = ..., limit: int | None = ..., "
                 f"new_transaction: bool = ..., skip_hooks: bool = ..., skip_validate: bool = ..., "
                 f"skip_before_save: bool = ..., skip_after_save: bool = ..., "
                 f"skip_after_commit: bool = ..., "
-                f"skip_on_rollback: bool = ...) -> list[dict]: ..."
+                f"skip_on_rollback: bool = ...) -> dict: ..."
             ),
         ),
         (
