@@ -228,6 +228,9 @@ class SplitSpec:
     scheduler: bool
     #: Sandbox every process (see SANDBOX_COMMON). `arc deploy --no-sandbox` turns it off.
     sandbox: bool = True
+    #: Restart the gateway when its source changes (`arc deploy dev`). Never for prod. Job workers
+    #: and the scheduler have no such option: `arc restart` picks their changes up.
+    reload: bool = False
     #: Folders OUTSIDE the project the processes must be able to write (a `filer_local_root` or
     #: `filer_spool_dir` that points elsewhere). The project itself is always writable.
     extra_write_paths: tuple[Path, ...] = ()
@@ -279,7 +282,7 @@ def _processes(spec: SplitSpec) -> list[tuple[str, str, str, str | None]]:
                 "gateway",
                 "gateway",
                 f"{spec.arc_bin} gateway serve --host {spec.host} --port {spec.port} "
-                f"--workers {spec.gateway_workers}",
+                f"--workers {spec.gateway_workers}" + (" --reload" if spec.reload else ""),
                 sizing.ROLE_GATEWAY,
             )
         )
@@ -399,7 +402,7 @@ def _owned_units(scope: Scope, base: str) -> list[str]:
 # Reading back what is deployed (arc status, arc doctor --deep)
 # --------------------------------------------------------------------------- #
 _EXEC_RE = re.compile(r"^ExecStart=(?P<arc>\S+) (?P<cmd>.+?)\s*$", re.MULTILINE)
-_GATEWAY_RE = re.compile(r"^gateway serve --host (\S+) --port (\d+) --workers (\d+)$")
+_GATEWAY_RE = re.compile(r"^gateway serve --host (\S+) --port (\d+) --workers (\d+)(?: --reload)?$")
 _WORKER_RE = re.compile(r"^lineup worker --queues (\S+)$")
 _SCHEDULER_RE = re.compile(r"^lineup scheduler --queues (\S+)$")
 

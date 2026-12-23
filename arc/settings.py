@@ -6,7 +6,7 @@ ARC settings design: one call site for every key, secret or not. The manager
 decides internally which store a key belongs in.
 
 Layout on disk:
-    .arc/arc.toml      -> [project]/[logging]/[secrets].provider only —
+    .arc/arc.toml      -> [project].name and [secrets].provider only —
                            structural/bootstrap config, still plain text
                            and git-tracked, unrelated to per-key values.
     .arc/arc.store.db  -> SQLite: every setting AND secret value (see

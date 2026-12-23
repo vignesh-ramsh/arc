@@ -213,7 +213,7 @@ Run this as your normal user, not with `sudo`. To avoid typing the URL every tim
 | `arc/` | the kernel source, cloned from `--kernel-repo` |
 | `plugins/` | where plugins are installed |
 | `.arc/` | project config: `arc.toml`, `plugins.lock`, the encrypted settings store `arc.store.db`, and the master key `arc.mkey` |
-| `config/`, `logs/`, `backups/` | per-environment overrides, log files, backup targets |
+| `logs/`, `backups/` | log files, backup targets |
 | `pyproject.toml`, `.venv/` | a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/) tying the kernel and every plugin into one virtual environment |
 | `.gitignore` | already excludes the master key, the settings store, `.venv/`, `arc/` and `plugins/*/` |
 
@@ -386,6 +386,8 @@ arc deploy dev --enable
 ```
 
 This runs **2 web workers, 1 worker per queue and 1 scheduler**, keeps them running across logouts and reboots (on Linux), and sets `restart_command` so `arc restart` works. Without `--enable` it only writes the units and never changes what is running.
+
+**Auto-reload.** The development gateway runs with `--reload`: saving a `.py` file under `arc/` or `plugins/` restarts its web workers, so API changes are served a second or two later. Logs, UI sources, schemas and test files do not restart it, and a file with a syntax error leaves it waiting for the next save. **Job workers and the scheduler are not reloaded**: after changing job code, or a hook that jobs run, use `arc restart`. `arc deploy dev --no-reload` turns it off; `arc deploy prod` never has it.
 
 **On a Mac: the same command, with launchd instead of systemd.** `arc deploy dev --enable` writes one LaunchAgent per process into `~/Library/LaunchAgents` (named `arc-<project>-gateway.plist`, `arc-<project>-worker-mail-1.plist` and so on), loads them, and they start now and at every login. launchd restarts exactly the process that died, 3 seconds later. It sets `restart_command` to `<project>/.venv/bin/arc deploy restart --name arc-<project>`, because `launchctl` restarts one job per command and `arc deploy restart` does all of them, so `arc restart` and `arc build` work as on Linux. What differs:
 
@@ -756,7 +758,7 @@ arc pgdb plan
 arc restart
 ```
 
-`arc update` runs `git pull --ff-only` on the kernel and every enabled plugin, skipping any with uncommitted changes. It does **not** touch the database or the running process: review `arc pgdb plan` for schema changes that came with the update, apply them with `arc pgdb migrate`, then `arc restart` once you are ready for the new code to take effect. (`arc restart` needs `restart_command`; `arc deploy dev` sets it.)
+`arc update` runs `git pull --ff-only` on the kernel and every enabled plugin, skipping any with uncommitted changes. It does **not** touch the database or the running process: review `arc pgdb plan` for schema changes that came with the update, apply them with `arc pgdb migrate`, then `arc restart` once you are ready for the new code to take effect. (A development gateway with auto-reload picks pulled Python changes up as soon as they arrive; its job workers still wait for the restart.) (`arc restart` needs `restart_command`; `arc deploy dev` sets it.)
 
 Use `arc build` after you add a plugin dependency by hand or change the Admin UI's source; it re-resolves dependencies and rebuilds frontends.
 

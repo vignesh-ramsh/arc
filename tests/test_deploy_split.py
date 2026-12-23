@@ -94,6 +94,15 @@ class TestGeneratedUnits:
             "/srv/shop/.venv/bin/arc gateway serve --host 127.0.0.1 --port 8001 --workers 2"
         )
 
+    def test_reload_is_for_the_gateway_only_and_still_reads_back(self):
+        texts = deploy.split_unit_texts(BASE, with_(reload=True))
+        command = parse(texts["arc-shop-gateway.service"])["Service"]["ExecStart"]
+        assert command.endswith("--workers 2 --reload")
+        others = [text for unit, text in texts.items() if unit != "arc-shop-gateway.service"]
+        assert not any("--reload" in text for text in others)
+        unit = deploy._parse_unit("arc-shop-gateway.service", texts["arc-shop-gateway.service"])
+        assert unit is not None and (unit.role, unit.workers, unit.port) == ("gateway", 2, 8001)
+
     def test_there_is_exactly_one_scheduler_and_it_polls_every_queue(self):
         names = deploy.split_unit_names(BASE, with_(queue_workers={"a": 5, "b": 5}))
         assert [n for n in names if "scheduler" in n] == ["arc-shop-scheduler.service"]
@@ -497,3 +506,10 @@ class TestStorageFoldersOutsideTheProject:
         mgr.set("filer_local_root", "/data/files")
         mgr.set("filer_spool_dir", "/data/files")
         assert _storage_write_paths(mgr, project) == (Path("/data/files"),)
+
+
+def test_reload_is_left_off_when_watchfiles_is_missing(monkeypatch):
+    from arc import cli
+
+    monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: None)
+    assert cli._can_reload() is False

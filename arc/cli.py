@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import importlib
+import importlib.util
 import inspect
 import json
 import os
@@ -172,7 +173,6 @@ def init(
     project_name: str = typer.Argument(
         None, help="Directory to create. Defaults to the current directory."
     ),
-    env: str = typer.Option("dev", "--env", help="Default ARC_ENV for this project."),
     kernel_repo: str = typer.Option(
         os.environ.get("ARC_KERNEL_REPO", ""),
         "--kernel-repo",
@@ -189,7 +189,7 @@ def init(
 ) -> None:
     """
     Scaffold a new ARC instance: arc/ (kernel, git-cloned), plugins/, .arc/,
-    config/, logs/, backups/ — and wire it all up as a single uv workspace.
+    logs/, backups/ — and wire it all up as a single uv workspace.
     """
     root = Path(project_name).resolve() if project_name else Path.cwd()
     root.mkdir(parents=True, exist_ok=True)
@@ -198,8 +198,7 @@ def init(
     permissions.create_private_dir(arc_dir)  # 0700; a project that already has one keeps its mode
     (arc_dir / "runtime").mkdir(parents=True, exist_ok=True)
 
-    for d in ["plugins", "config"]:
-        (root / d).mkdir(parents=True, exist_ok=True)
+    (root / "plugins").mkdir(parents=True, exist_ok=True)
     # logs hold client addresses and tracebacks; backups hold database dumps (every password hash).
     # Neither is for other users on the machine. An existing folder keeps its mode (`arc doctor --fix`).
     permissions.create_private_dir(root / "logs", permissions.SHARED_DIR_MODE)
@@ -258,17 +257,11 @@ def init(
 
         project_table = tomlkit.table()
         project_table["name"] = root.name
-        project_table["env"] = env
         doc["project"] = project_table
 
         secrets_section = tomlkit.table()
         secrets_section["provider"] = "local_file"
         doc["secrets"] = secrets_section
-
-        logging_table = tomlkit.table()
-        logging_table["level"] = "INFO"
-        logging_table["dir"] = "logs"
-        doc["logging"] = logging_table
 
         toml_path.write_text(tomlkit.dumps(doc))
         console.print(f"[green]Wrote default {toml_path}[/green]")
@@ -280,12 +273,6 @@ def init(
     # an old project directory that predates this store).
     SettingsManager(arc_dir)
     console.print(f"[green]Settings/secrets store ready: {arc_dir / 'arc.store.db'}[/green]")
-
-    # --- config/*.toml overlays -------------------------------------------
-    for env_name in ["common", "dev", "staging", "prod"]:
-        p = root / "config" / f"{env_name}.toml"
-        if not p.exists():
-            p.write_text(f"# {env_name} environment overrides — merged on top of .arc/arc.toml\n")
 
     # --- plugins.lock skeleton --------------------------------------------
     lock_path = arc_dir / "plugins.lock"
@@ -1756,8 +1743,17 @@ def _storage_write_paths(mgr: SettingsManager, root: Path) -> tuple[Path, ...]:
     return tuple(found)
 
 
+def _can_reload() -> bool:
+    """`gateway serve --reload` needs watchfiles, which comes with the gateway plugin. An older gateway
+    without it would exit at once on --reload, so the flag is left off and the reason said."""
+    if importlib.util.find_spec("watchfiles") is not None:
+        return True
+    err_console.print("Auto-reload is off: `watchfiles` is not installed. Update the gateway plugin, then run this again.")
+    return False
+
+
 def _deployment_spec(
-    root: Path, arc_bin: str, host: str, port: int, mode: str, *, sandbox: bool = True
+    root: Path, arc_bin: str, host: str, port: int, mode: str, *, sandbox: bool = True, reload: bool = False
 ) -> "deploy.SplitSpec":
     """What to run, from plugins.lock, the settings and (for prod) this machine's
     resources. `mode` is "dev" (2 web workers, 1 worker per queue) or "prod" (sized from the
@@ -1791,6 +1787,7 @@ def _deployment_spec(
         scheduler=has_lineup,
         sandbox=sandbox,
         extra_write_paths=_storage_write_paths(mgr, root) if sandbox else (),
+        reload=reload and mode == "dev" and _can_reload(),
     )
 
 
@@ -1883,11 +1880,12 @@ def _install_units(
     enable: bool,
     restart_command: str,
     sandbox: bool = True,
+    reload: bool = False,
 ) -> str:
     """Shared by `arc deploy dev` and `arc deploy prod`: work out the processes, write one
     unit per process, point `restart_command` at the target. Returns the target name."""
     base = deploy.base_name(root, name=name)
-    spec = _deployment_spec(root, arc_bin, host, port, mode, sandbox=sandbox)
+    spec = _deployment_spec(root, arc_bin, host, port, mode, sandbox=sandbox, reload=reload)
     # Before a single unit is written: if the processes can't fit PostgreSQL's connection limit the
     # command stops here with nothing changed, instead of installing a deployment that fails under load.
     mgr = SettingsManager(root / ".arc")
@@ -1975,6 +1973,12 @@ def deploy_dev(
         "no privilege gain, restricted system calls and sockets). Default ON; --no-sandbox is the way out if "
         "something legitimate is blocked.",
     ),
+    reload: bool = typer.Option(
+        True,
+        "--reload/--no-reload",
+        help="Restart the gateway whenever a .py file under arc/ or plugins/ changes. Default ON. "
+        "Job workers and the scheduler are not reloaded: use `arc restart` for those.",
+    ),
 ) -> None:
     """Install systemd --user units (macOS: launchd LaunchAgents), one per process (log writer,
     gateway, one worker per queue, scheduler), grouped under <name>.target (macOS: by name), and
@@ -2015,6 +2019,7 @@ def deploy_dev(
         enable=enable,
         restart_command=deploy.restart_command(scope, base=base_for_cmd, arc_bin=arc_bin),
         sandbox=sandbox and not launchd,
+        reload=reload,
     )
     if launchd:
         if sandbox:

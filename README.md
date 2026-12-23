@@ -41,7 +41,7 @@ duplication.
 ## Commands
 
 ```bash
-arc init [project_name] --kernel-repo <git-url-or-path> [--kernel-branch main] [--env dev]
+arc init [project_name] --kernel-repo <git-url-or-path> [--kernel-branch main]
 arc install <git-url> [--branch BRANCH] [--name NAME]
 arc build [-p/--plugin NAME] [--no-lock]
 arc settings get <key> [--reveal]
