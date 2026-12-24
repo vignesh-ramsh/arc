@@ -60,6 +60,7 @@ from .errorscmd import errors_command as _errors_command
 from .healthcmd import health as _health_command
 from .masterkeycmd import app as _master_key_app, choose_master_key
 from .plugin_cli import mount_plugin_clis
+from .runtime import as_one_transaction
 from .secrets import SecretsError
 from .settings import REDACTED, SettingsError, SettingsManager, cli_actor, set_process_actor
 from .status import status as _status_command
@@ -626,9 +627,10 @@ def _plugin_template_files(name: str, title: str | None = None, description: str
             "`002_`, ... when one depends on another — optional), and plugins run in "
             "`requires` order. The first failure stops the run; later routines stay "
             "pending.\n\n"
-            "IMPORTANT — every call inside run() commits on its own, so a routine that "
-            "fails half-way is NOT recorded and runs again from the top. Write it to be "
-            "safe to run twice: upsert or check-then-insert, never a bare insert.\n\n"
+            "Everything run() writes through arc.relay is saved together at the end, or not "
+            "at all if it fails; it then runs again from the top next time. Backfilling a "
+            "large table? Save each batch with new_transaction=True, so its rows are not "
+            "locked for the whole run, and make the routine safe to run twice.\n\n"
             "This file defines no `run` yet, so it is inactive. Delete it, or rename it "
             'and uncomment what you need.\n"""\n'
             "\n"
@@ -2851,7 +2853,7 @@ def perform(
     async def _run() -> Any:
         opened = await _open_every_capability(kernel)
         try:
-            return await _resolve_and_call()
+            return await as_one_transaction(kernel, _resolve_and_call)
         finally:
             await _close_all(opened)
 

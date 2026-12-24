@@ -35,7 +35,7 @@ import os
 import threading
 import warnings
 from pathlib import Path
-from typing import Any, Coroutine, Iterable
+from typing import Any, Awaitable, Callable, Coroutine, Iterable
 
 from . import _state
 from .kernel import ArcAdvisory, Kernel, KernelError
@@ -238,6 +238,40 @@ def shutdown() -> None:
     _state.set_kernel(None)
 
 
+def _ended_well(exc: BaseException) -> bool:
+    """A command leaving early on purpose: typer.Exit() / sys.exit() with code 0."""
+    if isinstance(exc, SystemExit):
+        return exc.code in (None, 0)
+    return getattr(exc, "exit_code", None) == 0
+
+
+async def as_one_transaction(kernel: Kernel, work: Callable[[], Awaitable[Any]]) -> Any:
+    """`await work()` with everything it writes through arc.relay in one transaction: saved together when it
+    returns (or exits with code 0), undone together when it raises. Then waits until the jobs it queued are
+    handed over, since the process usually ends next. Without relay it is just `await work()`."""
+    relay = kernel.get("relay") if kernel.has("relay") else None
+    in_transaction = getattr(relay, "run_in_transaction", None)
+    if in_transaction is None:
+        return await work()
+    left_early: BaseException | None = None
+
+    async def call() -> Any:
+        nonlocal left_early
+        try:
+            return await work()
+        except BaseException as exc:
+            if not _ended_well(exc):
+                raise
+            left_early = exc
+            return None
+
+    result = await in_transaction(call)
+    await relay.wait_for_enqueued()
+    if left_early is not None:
+        raise left_early
+    return result
+
+
 def run_async(
     coro: Coroutine[Any, Any, Any],
     *,
@@ -254,6 +288,10 @@ def run_async(
     this always closes what it opened, even when `coro` raises.
 
         arc.runtime.run_async(do_the_thing(), open=("pgdb", "redix"))
+
+    What `coro` writes through arc.relay is one transaction (as_one_transaction): a command that fails
+    half-way leaves nothing half-done. A command that never ends (a listener), or that must keep each step,
+    saves with `new_transaction=True`.
 
     A name in `open` that isn't actually registered this boot (e.g. an
     optional capability like redix) is silently skipped — same posture as
@@ -287,7 +325,11 @@ def run_async(
                 if callable(open_fn):
                     await open_fn()
                     opened.append(cap)
-            return await coro
+
+            async def work() -> Any:
+                return await coro
+
+            return await as_one_transaction(kernel, work)
         finally:
             for cap in reversed(opened):
                 close_fn = getattr(cap, "close", None)

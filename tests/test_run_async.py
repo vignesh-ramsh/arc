@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import typer
 
 from arc.runtime import run_async
 
@@ -122,3 +123,57 @@ class TestRunAsyncErrorCleanup:
             )
 
         assert calls == ["open:cap_a", "open:cap_b", "run", "close:cap_b", "close:cap_a"]
+
+
+class FakeRelay:
+    """Records what becomes of the one transaction a command runs in."""
+
+    def __init__(self, calls: list[str]):
+        self._calls = calls
+
+    async def run_in_transaction(self, call):
+        try:
+            result = await call()
+        except BaseException:
+            self._calls.append("undone")
+            raise
+        self._calls.append("saved")
+        return result
+
+    async def wait_for_enqueued(self):
+        self._calls.append("jobs handed over")
+
+
+class TestACommandIsOneTransaction:
+    @pytest.fixture
+    def run(self, project: Path):
+        calls: list[str] = []
+        write_lock(project, [{"name": "relay"}])
+        entry_points = [FakeEntryPoint("relay", lambda kernel: kernel.export("relay", FakeRelay(calls)))]
+
+        def run(error: BaseException | None):
+            async def _do():
+                if error is not None:
+                    raise error
+                return "result"
+
+            return run_async(_do(), project_root=project, entry_points=entry_points)
+
+        run.calls = calls
+        return run
+
+    def test_saved_when_it_returns(self, run):
+        assert run(None) == "result"
+        assert run.calls == ["saved", "jobs handed over"]
+
+    @pytest.mark.parametrize("error", [ValueError("x"), typer.Exit(code=1), typer.Abort(), SystemExit(2)])
+    def test_undone_when_it_fails(self, run, error):
+        with pytest.raises(type(error)):
+            run(error)
+        assert run.calls == ["undone"]
+
+    @pytest.mark.parametrize("leaving", [typer.Exit(), SystemExit(0), SystemExit()])
+    def test_leaving_early_with_success_still_saves(self, run, leaving):
+        with pytest.raises(type(leaving)):
+            run(leaving)
+        assert run.calls == ["saved", "jobs handed over"]
