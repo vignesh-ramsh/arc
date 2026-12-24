@@ -225,7 +225,7 @@ Every plugin is its own public GitHub repository. Install them in this order, **
 
 ```bash
 # PostgreSQL access
-arc install https://github.com/vignesh-ramsh/psqldb.git --name pgdb
+arc install https://github.com/vignesh-ramsh/pgdb.git
 arc pgdb setup
 
 # Redis / Valkey access
@@ -241,8 +241,6 @@ arc install https://github.com/vignesh-ramsh/authn.git
 arc install https://github.com/vignesh-ramsh/mail.git
 arc install https://github.com/vignesh-ramsh/admin.git
 ```
-
-> **The pgdb repository is called `psqldb`** — a leftover from before the plugin was renamed. Always pass `--name pgdb`. Without it the folder becomes `plugins/psqldb`, and `arc update` then silently skips the plugin (it looks for `plugins/pgdb`, finds nothing, and reports `skipped_no_git`) so pgdb would never receive updates.
 
 `arc pgdb setup` asks for the details of the role you created in step 4, tests the connection, and only then saves it:
 
