@@ -17,6 +17,7 @@ import json
 import logging
 import multiprocessing
 import os
+import shutil
 import socket
 import stat
 import tempfile
@@ -69,6 +70,14 @@ def record(name: str = "gateway.access", message: str = "GET /x -> 200 (1ms)", *
     for key, value in extra.items():
         setattr(rec, key, value)
     return rec
+
+
+@pytest.fixture
+def tmp_path():
+    """A short one: a socket's path may only have about 100 characters, and pytest's own is longer than that on a Mac."""
+    folder = Path(tempfile.mkdtemp(prefix="arc-", dir="/tmp")).resolve()
+    yield folder
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 @pytest.fixture

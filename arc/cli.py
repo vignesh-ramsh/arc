@@ -2866,6 +2866,8 @@ def perform(
 
     try:
         result = asyncio.run(_run())
+    except (typer.Exit, typer.Abort):
+        raise  # the function's own exit code
     except arc.relay.RelayError as exc:
         err_console.print(f"{exc.code or 'error'}: {exc.message}")
         raise typer.Exit(code=1)

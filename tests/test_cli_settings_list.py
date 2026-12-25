@@ -120,7 +120,7 @@ class TestListSecrets:
 
 def test_the_help_names_the_flag_and_says_what_it_does(mgr):
     result, output = run("list", "--help")
-    text = " ".join(output.split())
+    text = " ".join(output.replace("│", " ").split())  # a narrow terminal breaks the sentences, inside a frame
     assert result.exit_code == 0
     assert "--secrets" in text
     assert "ONLY secrets" in text and "not listed at all" in text

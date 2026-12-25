@@ -160,6 +160,11 @@ async def leaves_with_0(n):
     raise typer.Exit(code=0)
 
 
+async def leaves_with_3(n):
+    await add(n + "-a")
+    raise typer.Exit(code=3)
+
+
 async def leaves_with_1(n):
     await add(n + "-a")
     raise typer.Exit(code=1)
