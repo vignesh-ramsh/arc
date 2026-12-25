@@ -68,7 +68,24 @@ _TRIAL = '''from pathlib import Path
 def register(kernel):
     kernel.get("pgdb").register_model(Path(__file__).parent.parent / "schemas")
     kernel.get("pgdb").register_routines(Path(__file__).parent.parent / "routines")
-    kernel.export("trial", object(), requires=["pgdb"], optional_requires=[])
+    if kernel.has("relay"):
+        kernel.get("relay").register_tasks(Path(__file__).parent / "tasks")
+    kernel.export("trial", object(), requires=["pgdb"], optional_requires=["relay"])
+'''
+
+TRIAL_NIGHTLY = '''"""A scheduled job. Its schedule never comes round during a test."""
+
+import asyncio
+import uuid
+
+import arc
+
+
+@arc.relay.task(queue="default", cron="0 0 29 2 *")
+async def nightly(seconds=3):
+    """Leaves a note only when it reaches its end."""
+    await asyncio.sleep(seconds)
+    await arc.relay.save("trialnote", {"title": f"nightly {uuid.uuid4()}"})
 '''
 
 TRIAL_JOBS = '''"""Functions to run as a job, a command or a stream. Rows are named "<n>-a", "<n>-b", ..."""
@@ -292,14 +309,15 @@ async def _sql(dsn: str, statement: str) -> None:
 
 
 def _write_trial_plugin(home: Path) -> None:
-    (home / "trial").mkdir(parents=True)
+    (home / "trial" / "tasks").mkdir(parents=True)
     (home / "schemas").mkdir()
     (home / "routines").mkdir()
     (home / "plugin.toml").write_text(
-        '[plugin]\nname = "trial"\nversion = "0.1.0"\ncapability = "trial"\nrequires = ["pgdb"]\noptional_requires = []\n'
+        '[plugin]\nname = "trial"\nversion = "0.1.0"\ncapability = "trial"\nrequires = ["pgdb"]\noptional_requires = ["relay"]\n'
     )
     (home / "trial" / "__init__.py").write_text(_TRIAL)
     (home / "trial" / "jobs.py").write_text(TRIAL_JOBS)
+    (home / "trial" / "tasks" / "nightly.py").write_text(TRIAL_NIGHTLY)
     for name, fields in _TABLES.items():
         (home / "schemas" / f"{name}.json").write_text(json.dumps({"fields": fields}))
     # What installing the plugin would leave behind: this is how arc finds its register().

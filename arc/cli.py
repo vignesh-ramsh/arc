@@ -2779,7 +2779,7 @@ def _resolve_perform_target(target: str) -> tuple[str, str] | None:
 def perform(
     target: str = typer.Argument(
         ...,
-        help="'plugin.function_name' (a whitelisted function) or "
+        help="'plugin.function_name' (a whitelisted function or a scheduled job) or "
         "'module.path:function_name' (any function at all, imported directly).",
     ),
     args: str = typer.Option(
@@ -2798,7 +2798,8 @@ def perform(
 
       * "plugin.function_name" (no colon) — an existing
         @arc.relay.whitelist()-decorated function, invoked exactly the way
-        arc.relay.call() would (kwargs only — pass them via --kwargs).
+        arc.relay.call() would (kwargs only — pass them via --kwargs). Or a
+        scheduled job, by the name the admin's Jobs page shows.
 
       * "module.path:function_name" (colon before the function name) — ANY
         function at all, whitelisted or not: a plain helper, a hook
@@ -2810,7 +2811,7 @@ def perform(
     back to a plain repr.
 
         arc perform hrms.get_employee --kwargs '{"employee_id": "E001"}'
-        arc perform hrms.tasks.reports:nightly_headcount_report
+        arc perform hrms.nightly_headcount_report
         arc perform hrms._internal:recompute_leave_balance --args '["E001"]'
     """
     import arc
@@ -2838,12 +2839,18 @@ def perform(
             raise typer.Exit(code=1)
 
     async def _resolve_and_call() -> Any:
+        obj: Any = None
+        lineup = kernel.get("lineup") if kernel.has("lineup") else None
         if resolved_target is not None:
             module_path, attr_path = resolved_target
-            obj: Any = importlib.import_module(module_path)
+            obj = importlib.import_module(module_path)
             for part in attr_path.split("."):
                 obj = getattr(obj, part)
-            result = obj(*parsed_args, **parsed_kwargs)
+        elif lineup is not None and target not in {wf.name for wf in arc.relay.whitelisted()}:
+            obj = lineup.registered(target)
+        if obj is not None:
+            # a job (@arc.relay.task) is wrapped for the queue, and only a worker can call the wrapper
+            result = (lineup.original(obj) if lineup is not None else obj)(*parsed_args, **parsed_kwargs)
         else:
             result = arc.relay.call(target, **parsed_kwargs)
         if inspect.isawaitable(result):
