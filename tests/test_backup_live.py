@@ -147,14 +147,14 @@ def test_a_refused_restore_changes_nothing(source, other, tmp_path, problem):
     assert not (tmp_path / "old.key").exists()
 
 
-@pytest.mark.xfail(strict=True, reason="known bug: pg_restore runs without --single-transaction, so what it dropped stays dropped")
 def test_a_forced_restore_that_fails_half_way_changes_nothing(source, other, tmp_path):
     """A table made after the backup points at an old one, which therefore cannot be dropped."""
     other.sql("CREATE TABLE later (id uuid PRIMARY KEY, number varchar(40) REFERENCES trialorder (number))")
     before = other.database_content()
     options = ["--key-file", source.backup.key, "--old-key-file", str(tmp_path / "old.key"), "--force", "--yes"]
-    other.arc("restore", source.backup.db, *options, fails=True, **PASSPHRASE)
+    output = " ".join(other.arc("restore", source.backup.db, *options, fails=True, **PASSPHRASE).split())
     assert difference(before, other.database_content()) == []
+    assert "The database was not changed. Tables that this dump does not hold: later." in output, output
 
 
 def test_a_backup_made_while_the_system_is_in_use(tmp_path):

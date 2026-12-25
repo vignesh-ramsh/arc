@@ -466,7 +466,7 @@ def _restore(
         try:
             pgdump.restore(dsn, dump_path, replace=force, portable=True)
         except pgdump.DumpError as exc:
-            raise _fail(f"{exc}\nNothing else was restored.") from exc
+            raise _fail(f"{exc}\nNothing was restored.") from exc
         console.print(f"[green]Database restored[/green] into {escape(pgdump.connection_args(dsn)[1])}.")
 
     old_hex = None
