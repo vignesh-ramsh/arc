@@ -48,10 +48,11 @@ import threading
 import time
 import traceback
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger("arc.errors")
 
@@ -66,6 +67,7 @@ _MAX_MESSAGE = 500
 _MAX_CONTEXT_VALUE = 200
 _MAX_FINGERPRINTS = 1000  # distinct fingerprints remembered for rate limiting and counting
 _MIN_SECRET_LENGTH = 8  # a shorter "secret" would blank out ordinary words
+_MIN_PASSWORD_LENGTH = 4  # in an address there is no doubt that it is one
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _ENV_PYTHON = re.compile(r"(?:^|/)(?:site-packages|dist-packages)/(.+)$")
 
@@ -314,6 +316,30 @@ def _message(exc: BaseException) -> str:
         return "<message unavailable>"
 
 
+def _passwords(value: str) -> set[str]:
+    """The password in a secret that is an address (postgresql://user:password@host/db), as it is written there and
+    as a program that uses it sees it."""
+    if "://" not in value:
+        return set()
+    try:
+        password = urlsplit(value).password
+    except ValueError:
+        return set()
+    return {password, unquote(password)} if password else set()
+
+
+def redact(text: str, secrets: Iterable[Any]) -> str:
+    """`text` without the values of `secrets`, nor the password inside one that is an address."""
+    whole = {value for value in secrets if isinstance(value, str) and len(value) >= _MIN_SECRET_LENGTH}
+    passwords = {password for value in whole for password in _passwords(value) if len(password) >= _MIN_PASSWORD_LENGTH}
+    # The longest first: one may be the beginning of another. A short password only as a word of its own.
+    patterns = [
+        re.escape(value) if len(value) >= _MIN_SECRET_LENGTH else rf"(?<!\w){re.escape(value)}(?!\w)"
+        for value in sorted(whole | passwords, key=len, reverse=True)
+    ]
+    return re.sub("|".join(patterns), "***REDACTED***", text) if patterns else text
+
+
 def scrub(text: str) -> str:
     """`text` with every secret setting's value replaced, e-mail addresses masked, and the length
     capped: an exception message often quotes the data that caused it ("Key (email)=(a@b.com)
@@ -321,11 +347,9 @@ def scrub(text: str) -> str:
     if _kernel is not None:
         try:
             values = _kernel.settings.secret_values_for_redaction()
-        except Exception:  # noqa: BLE001 - without the list, still mask what can be recognised
-            values = []
-        for value in values:
-            if isinstance(value, str) and len(value) >= _MIN_SECRET_LENGTH:
-                text = text.replace(value, "***REDACTED***")
+        except Exception:  # noqa: BLE001 - it may hold one, and nobody can tell
+            return "<left out: the secret settings could not be read>"
+        text = redact(text, values)
     text = _EMAIL.sub("[email]", text)
     return text if len(text) <= _MAX_MESSAGE else text[: _MAX_MESSAGE - 1] + "…"
 

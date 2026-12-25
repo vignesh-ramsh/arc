@@ -162,6 +162,33 @@ class TestWhatIsKept:
         (record,) = lines(caplog)
         assert "hunter2" not in record.getMessage() and "***REDACTED***" in record.getMessage()
 
+    def test_a_secret_that_begins_like_another_is_replaced_whole(self, kernel):
+        kernel.settings.set("one", "tok-0123456789", secret=True)
+        kernel.settings.set("two", "tok-0123456789-and-the-rest", secret=True)
+        assert errors.scrub("bad tok-0123456789-and-the-rest, tok-0123456789") == "bad ***REDACTED***, ***REDACTED***"
+
+    @pytest.mark.parametrize(
+        ("address", "text", "expected"),
+        [
+            ("postgresql://arc:pa55word-x9@db/arc", "password 'pa55word-x9' refused", "password '***REDACTED***' refused"),
+            ("redis://:s3cr3t@cache:6379/0", "AUTH s3cr3t", "AUTH ***REDACTED***"),  # shorter than other secrets have to be
+            ("redis://:main@cache:6379/0", "main in domain, main.py", "***REDACTED*** in domain, ***REDACTED***.py"),
+            ("postgresql://arc:p%40ss%2Fw0rd@db/arc", "p@ss/w0rd or p%40ss%2Fw0rd", "***REDACTED*** or ***REDACTED***"),
+            ("postgresql://arc@db/arc", "arc at db", "arc at db"),
+            ("http://[broken", "http://[broken or not", "***REDACTED*** or not"),
+        ],
+    )
+    def test_the_password_inside_an_address_is_replaced_on_its_own(self, kernel, address, text, expected):
+        kernel.settings.set("address", address, secret=True)
+        assert errors.scrub(text) == expected
+
+    def test_when_the_secrets_cannot_be_read_the_text_is_left_out(self, kernel, monkeypatch):
+        def unreadable():
+            raise OSError("the settings store is locked")
+
+        monkeypatch.setattr(kernel.settings, "secret_values_for_redaction", unreadable)
+        assert errors.scrub("bad tok-0123456789abcdef") == "<left out: the secret settings could not be read>"
+
     def test_a_short_secret_is_left_alone_so_ordinary_words_survive(self, kernel):
         kernel.settings.set("pin", "abc", secret=True)
         assert errors.scrub("the abc of it") == "the abc of it"
