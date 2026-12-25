@@ -13,7 +13,7 @@ own (`arc.boot()` is once per process, and the other tests put fakes in `arc`):
         project.run(Path(__file__).parent / "live" / "sign_in.py")
 
 Needs ARC_TEST_PG_DSN (databases are created and dropped beside the one it names) and valkey-server or redis-server;
-skipped otherwise. Every project has one extra plugin, `trial`: the tables `trialorder` and `trialnote`, and the jobs in
+skipped otherwise. Every project has one extra plugin, `trial`: the tables `trialorder`, `trialnote` and `trialline`, and the jobs in
 TRIAL_JOBS below.
 """
 
@@ -49,6 +49,16 @@ _TABLES = {
     "TrialNote": [
         {"id": "AA01", "name": "title", "type": "STRING", "length": 80, "required": True, "unique": True},
         {"id": "AA02", "name": "notes", "type": "TEXT"},
+    ],
+    "TrialLine": [
+        {"id": "AA01", "name": "note", "type": "REFERENCE", "target": "TrialNote"},
+        {"id": "AA02", "name": "note_title", "type": "REFERENCE", "target": "TrialNote", "target_field": "title"},
+        {"id": "AA03", "name": "item", "type": "STRING", "length": 40},
+        {"id": "AA04", "name": "day", "type": "DATE"},
+        {"id": "AA05", "name": "due", "type": "DATETIME"},
+        {"id": "AA06", "name": "starts", "type": "TIME"},
+        {"id": "AA07", "name": "price", "type": "DECIMAL", "precision": 10, "scale": 2},
+        {"id": "AA08", "name": "weight", "type": "FLOAT"},
     ],
 }
 
@@ -360,15 +370,21 @@ async def opened() -> AsyncIterator[None]:
     import arc
 
     arc.boot()
+    # a project may have been made without the last two (live_project's `plugins`)
+    redix, lineup = getattr(arc, "redix", None), getattr(arc, "lineup", None)
     await arc.pgdb.open()
-    await arc.redix.open()
-    await arc.lineup.open_producer()
+    if redix:
+        await redix.open()
+    if lineup:
+        await lineup.open_producer()
     logging.disable(logging.CRITICAL)  # many checks fail on purpose
     try:
         yield
     finally:
-        await arc.lineup.close()
-        await arc.redix.close()
+        if lineup:
+            await lineup.close()
+        if redix:
+            await redix.close()
         await arc.pgdb.close()
 
 
