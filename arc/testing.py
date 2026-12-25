@@ -24,6 +24,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -145,6 +146,55 @@ class LiveProject:
     def __init__(self, root: Path, env: dict[str, str]) -> None:
         self.root = root
         self.env = env
+        self.dsn = env["ARC_SECRET_PGDB_DSN"]
+
+    def arc(self, *args: str, fails: bool = False, **env: str) -> str:
+        """Run an `arc` command as an operator's script would, and return its output. An AssertionError unless it
+        succeeds, or with `fails` unless it is refused."""
+        done = subprocess.run(
+            [arc_command(), *args], cwd=self.root, env=self.env | env, stdin=subprocess.DEVNULL, capture_output=True, text=True
+        )
+        output = done.stdout + done.stderr
+        assert (done.returncode != 0) == fails, f"arc {' '.join(args)}: exit code {done.returncode}\n{output[-3000:]}"
+        assert "Traceback" not in output, output[-3000:]
+        return output
+
+    def sql(self, statement: str) -> list[tuple]:
+        async def fetch() -> list[tuple]:
+            import asyncpg
+
+            conn = await asyncpg.connect(self.dsn)
+            try:
+                return [tuple(row) for row in await conn.fetch(statement)]
+            finally:
+                await conn.close()
+
+        return asyncio.run(fetch())
+
+    def use_pg_tools(self) -> None:
+        """Put a pg_dump and pg_restore first on the PATH that are not older than the server: they refuse a newer one."""
+        import pytest
+
+        server = int(self.sql("SHOW server_version_num")[0][0]) // 10000
+        beside = [f"/opt/homebrew/opt/postgresql@{server}/bin", f"/usr/local/opt/postgresql@{server}/bin", f"/usr/lib/postgresql/{server}/bin"]
+        for folder in [*os.environ.get("PATH", "").split(os.pathsep), *beside]:
+            tool = Path(folder) / "pg_dump"
+            if not tool.is_file() or not (Path(folder) / "pg_restore").is_file():
+                continue
+            version = subprocess.run([str(tool), "--version"], capture_output=True, text=True).stdout
+            found = re.search(r"\b(\d+)", version)
+            if found and int(found[1]) >= server:
+                self.env["PATH"] = folder + os.pathsep + self.env.get("PATH", "")
+                return
+        pytest.skip(f"no pg_dump and pg_restore of PostgreSQL {server} or newer found")
+
+    def database_content(self) -> list[str]:
+        """Everything in the database, as sorted lines: rows, tables, keys, indexes, triggers, functions, sequences."""
+        done = subprocess.run(
+            ["pg_dump", "--no-owner", "--no-privileges", self.dsn], env=self.env, capture_output=True, text=True, check=True
+        )
+        # \restrict carries a random word
+        return sorted(line for line in done.stdout.splitlines() if line and not line.startswith(("--", "\\restrict", "\\unrestrict")))
 
     def run(self, script: Path, *args: str, timeout: float = 120) -> None:
         """Run one script of checks and fail with its output unless every check passed."""
@@ -164,7 +214,10 @@ class LiveProject:
 
 
 @contextlib.contextmanager
-def live_project(root: Path, plugins_dir: Path, plugins: tuple[str, ...] = PLUGINS) -> Iterator[LiveProject]:
+def live_project(
+    root: Path, plugins_dir: Path, plugins: tuple[str, ...] = PLUGINS, *, migrate: bool = True
+) -> Iterator[LiveProject]:
+    """`migrate=False` leaves the database empty, as on a new machine before a restore."""
     import pytest
 
     dsn = os.environ.get("ARC_TEST_PG_DSN")
@@ -205,9 +258,11 @@ def live_project(root: Path, plugins_dir: Path, plugins: tuple[str, ...] = PLUGI
             [redis, "--port", str(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", str(root)],
             stdout=subprocess.DEVNULL,
         )
-        migrated = subprocess.run([arc_command(), "pgdb", "migrate", "--yes"], cwd=root, env=env, capture_output=True, text=True)
-        if migrated.returncode != 0:
-            raise RuntimeError(f"arc pgdb migrate failed:\n{migrated.stdout[-3000:]}\n{migrated.stderr[-3000:]}")
+        if migrate:
+            command = [arc_command(), "pgdb", "migrate", "--yes"]
+            migrated = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+            if migrated.returncode != 0:
+                raise RuntimeError(f"arc pgdb migrate failed:\n{migrated.stdout[-3000:]}\n{migrated.stderr[-3000:]}")
         yield LiveProject(root, env)
     finally:
         if server is not None:

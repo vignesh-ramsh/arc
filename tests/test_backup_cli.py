@@ -3,7 +3,7 @@
 The database tools are replaced by a stand-in recording what they were asked to do, so what is checked here is
 the commands' behaviour: which database a restore will touch, which master key opens a backup and when this
 project's own key is replaced, what is asked for, what is reported, and that failures are messages rather than
-tracebacks. The real pg_dump / pg_restore round trip is in tests/integration/test_backup_restore_drill.py.
+tracebacks. The real pg_dump / pg_restore round trip is in test_backup_live.py.
 """
 
 from __future__ import annotations
