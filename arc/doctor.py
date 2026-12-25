@@ -38,9 +38,11 @@ here shows either, for the same reason.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import warnings
+from pathlib import Path
 from typing import Any
 
 import typer
@@ -48,7 +50,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from . import permissions, resolver, settings as arc_settings
+from . import _services_file, permissions, resolver, settings as arc_settings
 from .kernel import ArcAdvisory
 from .registry import RegistryError, load_lock
 from .runtime import BootError, find_project_root
@@ -116,9 +118,13 @@ def doctor(
         return
 
     exposed, repaired, unrepaired = _check_permissions(root, fix)
+    services_problem = _services_file.check(root)
+    own_calls = [found for spec in plan.load_order for found in own_http_calls(root / "plugins" / spec.name)]
 
     if as_json:
         output = plan.to_dict()
+        output["services_file"] = {"problem": services_problem}
+        output["own_http_calls"] = [{"file": f"plugins/{file}", "line": line, "package": name} for file, line, name in own_calls]
         output["permissions"] = {
             "exposed": [f.to_dict() for f in exposed],
             "fixed": [f.to_dict() for f in repaired],
@@ -127,7 +133,7 @@ def doctor(
         if deep:
             output["deep"] = _run_deep()
         print(json.dumps(output, indent=2))
-        if unrepaired:
+        if unrepaired or services_problem:
             raise typer.Exit(code=1)
         return
 
@@ -162,11 +168,56 @@ def doctor(
 
     console.print("[bold green]Boot resolution OK.[/bold green]")
     _print_permissions(root, exposed, repaired, unrepaired, fix)
+    if services_problem:
+        console.print(f"[red]error:[/red] {escape(services_problem)}")
+    for file, line, name in own_calls:
+        console.print(
+            f"[yellow]warning:[/yellow] plugins/{file}:{line} uses {name}, which skips the checks of arc.http: with an "
+            f"address from a user it can reach this server's internal network."
+        )
+    if own_calls:
+        console.print(
+            f"Use arc.http there. If the address only ever comes from a setting, end that line with `{FIXED_ADDRESS}`.",
+            markup=False,
+        )
 
     if deep:
         _print_deep(_run_deep())
-    if unrepaired:
+    if unrepaired or services_problem:
         raise typer.Exit(code=1)
+
+
+#: Packages that call other servers and know nothing of arc.http's checks.
+_HTTP_PACKAGES = ("httpx", "requests", "aiohttp", "urllib.request", "urllib3", "http.client", "pycurl")
+#: On the line of an import: this code only calls an address from the settings, never one from a user.
+FIXED_ADDRESS = "# arc: fixed address"
+_NOT_PLUGIN_CODE = {"tests", "node_modules", "__pycache__", ".venv", "venv", "build", "dist"}
+
+
+def own_http_calls(plugin: Path) -> list[tuple[str, int, str]]:
+    """(file, line, package) of every import in a plugin that calls other servers without arc.http. Reads the source;
+    runs nothing."""
+    found = []
+    for file in sorted(plugin.rglob("*.py")):
+        if _NOT_PLUGIN_CODE & set(file.relative_to(plugin).parts):
+            continue
+        try:
+            source = file.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            continue  # not this check's business
+        lines = source.splitlines()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+            else:
+                continue
+            package = next((p for p in _HTTP_PACKAGES for name in names if name == p or name.startswith(p + ".")), None)
+            if package and FIXED_ADDRESS not in lines[node.lineno - 1]:
+                found.append((str(file.relative_to(plugin.parent)), node.lineno, package))
+    return found
 
 
 def _check_permissions(

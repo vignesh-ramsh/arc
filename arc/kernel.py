@@ -69,6 +69,8 @@ RESERVED_CAPABILITY_NAMES = frozenset(
         "errors",
         "health",
         "events",
+        "guard",
+        "http",
         "log",
         # public API re-exported on the arc package
         "boot",

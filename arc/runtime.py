@@ -130,6 +130,7 @@ def boot(
         # entrypoint separately.
         from . import deploy_settings as _deploy_settings
         from . import errors as _errors
+        from . import guard as _guard
         from . import log as _log
         from . import tracing as _tracing
         from . import tz as _tz
@@ -149,6 +150,8 @@ def boot(
         _errors.declare(kernel)
         # How the project is run (restart command, job queues): declared so the admin Settings page lists them.
         _deploy_settings.declare(kernel)
+        # Which connections may be opened, and to where (arc.http, the connection guard).
+        _guard.declare(kernel)
 
         for warning in plan.warnings:
             kernel.advise(warning)
@@ -172,6 +175,7 @@ def boot(
         # its own register(). Any failure below tears this back down.
         _state.set_kernel(kernel)
         try:
+            _guard.start(kernel)  # before the plugins: each tells it the addresses in its own settings
             for spec in plan.load_order:
                 register = _load_register(spec)
                 kernel._begin_plugin(spec)
@@ -198,6 +202,7 @@ def boot(
             settings_manager.validate_declared()
             _tz.server_timezone()  # eager IANA-name check — same "fail at boot" reasoning
             _tracing.validate_sample_rate(kernel)  # eager range checks (sample rate, exporter timeouts), same reasoning
+            _guard.validate(kernel)
         except SettingsError as exc:
             _state.set_kernel(None)
             raise BootError(str(exc)) from exc

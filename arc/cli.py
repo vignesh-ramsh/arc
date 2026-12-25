@@ -282,6 +282,15 @@ def init(
         console.print(f"[green]Created empty {lock_path}[/green]")
 
     # --- .gitignore --------------------------------------------------------
+    # --- config/services.toml: which other servers plugins may call; all comments to begin with ---
+    from . import _services_file
+
+    services_path = root / _services_file.FILE
+    if not services_path.exists():
+        services_path.parent.mkdir(exist_ok=True)
+        services_path.write_text(_services_file.TEMPLATE, encoding="utf-8")
+        console.print(f"[green]Wrote {services_path}[/green]")
+
     # arc/ and plugins/*/ are each their OWN independent git repos. If this
     # project root is also a git repo, git would otherwise treat them as
     # "embedded repositories" (silently skipped or added as a dangling

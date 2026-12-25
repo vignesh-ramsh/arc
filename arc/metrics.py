@@ -121,9 +121,10 @@ def collect(kernel: Any) -> dict[str, dict]:
     arc.health.check() skips a capability with no health()."""
     results: dict[str, dict] = {}
     # not a plugin's: the kernel's own count of the errors this process has reported (arc.errors)
-    from . import errors
+    from . import errors, guard
 
     results["errors"] = errors.metrics()
+    results["guard"] = guard.metrics()
     for name, cap in kernel.capabilities().items():
         metrics_fn = getattr(cap.instance, "metrics", None)
         if not callable(metrics_fn):

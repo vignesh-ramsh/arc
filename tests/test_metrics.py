@@ -28,7 +28,7 @@ class TestCollect:
             entry_points=[FakeEntryPoint("widget", lambda k: k.export("widget", object()))],
         )
         # only the kernel's own entry (arc.errors): the widget, having no metrics(), contributes nothing
-        assert set(metrics_collect(kernel)) == {"errors"}
+        assert set(metrics_collect(kernel)) == {"errors", "guard"}
 
     def test_the_kernels_own_error_counts_are_always_collected(self, project: Path):
         write_lock(project, [{"name": "widget"}])
@@ -49,7 +49,7 @@ class TestCollect:
             entry_points=[FakeEntryPoint("widget", lambda k: k.export("widget", Widget()))],
         )
         collected = metrics_collect(kernel)
-        assert collected["widget"] == {"count": 3} and set(collected) == {"widget", "errors"}
+        assert collected["widget"] == {"count": 3} and set(collected) == {"widget", "errors", "guard"}
 
     def test_a_raising_metrics_method_is_isolated_not_fatal(self, project: Path):
         class Good:

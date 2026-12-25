@@ -758,6 +758,86 @@ created_at = arc.uuid7.extract_timestamp(some_id)   # -> aware UTC datetime
 Raises `ValueError` if `some_id` isn't actually a version-7 UUID — a v4 id
 has no embedded timestamp to extract.
 
+### 4.8 `arc.http`: calling other servers
+
+**What it is:** the one way for a plugin to call another server. An address that may come from a user (a link to import, a
+webhook, a picture) can otherwise be used to reach what only this server can: its database, its private network, the cloud
+provider's metadata address (SSRF).
+
+```python
+response = await arc.http.get(url)                                  # an httpx.Response
+response = await arc.http.post(url, json={...}, headers={...}, timeout=10, max_bytes=1_000_000)
+await arc.http.check(url)                                           # only the check, e.g. before saving a webhook
+```
+
+- **Public addresses only.** This machine, the private network and similar are refused however they are written
+  (`127.1`, `2130706433`, `[::ffff:127.0.0.1]`) and whatever name points to them. The connection is made to the very
+  address that was checked, so a DNS answer that changes in between is no way around it.
+- **Redirects are checked too**, up to 5. Your own headers (an API key) aren't sent on to another site.
+- **Limits:** 30 seconds and 25 MB (after unpacking), unless you pass others.
+- **Errors:** `arc.http.HttpError`, see the table below. A status such as 404 is no error.
+
+**`config/services.toml`**, in the project folder, lists your internal services. A plugin calls one by its name; no address
+a user types reaches it. The file can also limit the outside sites:
+
+```toml
+[services]
+reports = "http://127.0.0.1:4200"
+legacy  = "tcp://10.0.0.5:3306"      # not a web server: the plugin connects with its own package
+
+[outside]
+allowed = ["api.stripe.com", "*.example.com"]      # empty: every public site
+```
+
+```python
+await arc.http.service("reports").get("/monthly", params={"year": 2026})
+```
+
+A saved change is used within a second or two, without a restart. With a mistake in the file, a running process goes on with
+the last one that was right, and one that starts allows nothing it could name; `arc doctor` and `logs/system.jsonl` say what
+is wrong. `arc backup --settings` includes the file.
+
+**What an API client gets** when the plugin doesn't handle the error itself. The internal address is only in the log:
+
+| Error | Status | Sentence |
+|---|---|---|
+| `Refused`: an internal address, or a site not in `[outside]` | 400 | This address can't be used. |
+| `NoSuchService`: the name isn't in `config/services.toml`; `Blocked`: that file has a mistake | 500 | This URL is blocked. Contact your administrator. |
+| The connection guard refused what another package opened (4.9) | 500 | This URL is blocked. Contact your administrator. |
+| `Unreachable` | 502 | The other server could not be reached. |
+| `TooLarge` | 502 | The other server's answer is too large. |
+| `TimedOut` | 504 | The other server did not answer in time. |
+
+The database, Redis, file storages (Crate, S3) and mail servers have settings of their own and need none of this.
+
+`arc doctor` warns about plugin code that imports httpx, requests, aiohttp, urllib3 and the like. If such code only ever
+calls an address from the settings, end the line of the import with `# arc: fixed address`.
+
+### 4.9 The connection guard
+
+**What it is:** a second look at every connection a Python package opens in an ARC process, so also at those that skip
+`arc.http`. One to an internal address that none of ARC's settings names is handled as `connection_guard` says:
+
+| `connection_guard` | |
+|---|---|
+| `log` (default) | allowed, with a warning in `logs/system.jsonl` that names the address and the code that opened it |
+| `block` | refused (a `PermissionError`; packages wrap it in their own connection error), with the same warning |
+| `off` | not looked at |
+
+```bash
+arc settings set connection_guard block     # used within a second, no restart
+```
+
+Allowed are the addresses, with their port, of the database, Redis, file storages, mail accounts, tracing and error
+tracking, a proxy from the environment, and `config/services.toml`. A plugin that keeps an address in a setting of its own names it
+in `register()`, and again when it changes: `arc.guard.allow("myplugin", [url])`. `arc.guard.allowed()` lists them all.
+
+**What it can't do:** it sees an address, not who chose it, so with a package other than `arc.http` a user's address can still
+reach the allowed ones, such as Redis. Nor does it see programs a plugin starts (`curl`), or packages that open connections
+in C (`pycurl`, `psycopg`'s libpq). It is a net under `arc.http`, not a replacement.
+
+`connection_guard` and `config/services.toml` can be changed only on the server, not in Admin.
+
 ---
 
 ## 5. Errors You Might See
@@ -994,6 +1074,9 @@ boot has happened).
 | Get the project's configured display timezone               | `arc.tz.server_timezone()`                   |
 | Generate a real row id before an INSERT happens              | `arc.uuid7.generate()`                       |
 | Recover the creation instant embedded in a UUIDv7             | `arc.uuid7.extract_timestamp(id)`            |
+| Call another server                                        | `await arc.http.get(url)` / `.post(url, json=...)` |
+| Call a service on the private network                       | `await arc.http.service("name").get("/path")` |
+| Allow connections to an address from my own setting         | `arc.guard.allow("myplugin", [url])`         |
 | Call any function from the terminal, once                  | `arc perform <target> [--args ...] [--kwargs ...]` |
 | Get an interactive prompt with everything booted            | `arc console`                                |
 

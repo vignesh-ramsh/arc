@@ -75,7 +75,9 @@ _STATIC_REEXPORTS = '''from typing import Any, Literal, TypedDict, overload
 
 from . import codec as codec
 from . import events as events
+from . import guard as guard
 from . import health as health
+from . import http as http
 from . import log as log
 from .kernel import ArcAdvisory as ArcAdvisory
 from .kernel import Capability as Capability

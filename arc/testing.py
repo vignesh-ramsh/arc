@@ -290,6 +290,11 @@ def live_project(
             [redis, "--port", str(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", str(root)],
             stdout=subprocess.DEVNULL,
         )
+        # Strict, so that every live test also proves that what ARC itself connects to is allowed.
+        command = [arc_command(), "settings", "set", "connection_guard", "block"]
+        done = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RuntimeError(f"arc settings set failed:\n{done.stdout[-3000:]}\n{done.stderr[-3000:]}")
         if migrate:
             command = [arc_command(), "pgdb", "migrate", "--yes"]
             migrated = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
