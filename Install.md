@@ -292,13 +292,13 @@ Migrate also writes the SQL it ran to `migrations/*.sql` inside each plugin's fo
 ## 8. Create the first admin user
 
 ```bash
-arc authn create-user --email you@example.com --superuser
+arc authn create-user --username you --email you@example.com --superuser
 ```
 
 It prompts for a password (hidden, with confirmation). Passwords are scored with [zxcvbn](https://github.com/dropbox/zxcvbn) and must reach a minimum score (`authn_min_password_score`, default 3 out of 4), so something like `Password1!` will be refused. To have ARC generate a strong one instead and print it **once**:
 
 ```bash
-arc authn create-user --email you@example.com --superuser --random-password
+arc authn create-user --username you --email you@example.com --superuser --random-password
 ```
 
 `--superuser` creates the `Superuser` role if it does not exist and grants it. It bypasses every role check, so give it only to administrators — ARC prints a warning to that effect.

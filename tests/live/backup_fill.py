@@ -12,7 +12,7 @@ from arc.testing import run_checks
 
 async def main(check):
     password = "Corr3ct-horse-" + secrets.token_hex(6)
-    user = {"email": "ann@example.com", "status": "Active"}
+    user = {"username": "ann", "email": "ann@example.com", "status": "Active"}
     await arc.relay.save("_users", {**user, "password_hash": await arc.authn.hash_password(password)})
 
     for i in range(50):
