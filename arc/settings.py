@@ -103,7 +103,7 @@ def env_secret_name(key: str) -> str:
 def cli_actor() -> str:
     """Who to record for anything written from a terminal: `cli:<os user>@<host>`. There is no
     signed-in identity at a shell, so the operating-system user and machine stand in. The admin
-    console records the signed-in user's e-mail instead."""
+    console records the signed-in user's username instead."""
     user = os.environ.get("USER")
     if not user:
         try:

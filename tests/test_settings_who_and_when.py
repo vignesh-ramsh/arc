@@ -1,6 +1,6 @@
 """A setting records WHO last changed it and WHEN (`setting.updated_by` / `updated_at`, and the same two
 columns on `secret`). Every path that writes one says who: the admin console passes the signed-in user's
-e-mail, a terminal command passes `cli:<os user>@<host>`. (Values are not kept: the store holds the current one.)
+username, a terminal command passes `cli:<os user>@<host>`. (Values are not kept: the store holds the current one.)
 """
 
 from __future__ import annotations
@@ -68,11 +68,11 @@ class TestEveryTerminalPathRecordsIt:
 class TestAWebChangeRecordsTheSignedInUser:
     def test_a_later_write_replaces_who_and_when(self, project):
         mgr = SettingsManager(project / ".arc")
-        mgr.set("k", "1", updated_by="alice@example.com")
+        mgr.set("k", "1", updated_by="alice")
         first = who_when(project, "k")
-        mgr.set("k", "2", updated_by="bob@example.com")
+        mgr.set("k", "2", updated_by="bob")
         second = who_when(project, "k")
-        assert first[0] == "alice@example.com" and second[0] == "bob@example.com"
+        assert first[0] == "alice" and second[0] == "bob"
         assert second[1] >= first[1]
 
 

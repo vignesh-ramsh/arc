@@ -36,7 +36,7 @@ class TestCreatingAKeyWithATypeAndADescription:
         mgr.set(
             "retry_limit",
             "5",
-            updated_by="a@example.com",
+            updated_by="ann",
             type="int",
             description="How many times to retry.",
         )
@@ -46,7 +46,7 @@ class TestCreatingAKeyWithATypeAndADescription:
             "int",
             "How many times to retry.",
             1,
-            "a@example.com",
+            "ann",
         )
 
     def test_the_description_is_trimmed(self, mgr: SettingsManager):
@@ -66,9 +66,9 @@ class TestCreatingAKeyWithATypeAndADescription:
             secret=True,
             type="int",
             description="The pin.",
-            updated_by="a@example.com",
+            updated_by="ann",
         )
-        assert stored(mgr, "api_pin") == (None, 1, "int", "The pin.", 1, "a@example.com")
+        assert stored(mgr, "api_pin") == (None, 1, "int", "The pin.", 1, "ann")
         assert mgr.get("api_pin", reveal=True) == 1234
 
     def test_list_all_shows_the_type_and_the_description(self, mgr: SettingsManager):

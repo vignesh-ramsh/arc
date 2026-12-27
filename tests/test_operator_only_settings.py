@@ -72,7 +72,7 @@ class TestReporting:
 
     def test_the_description_stays_editable(self, mgr):
         """Only the value is guarded: explaining what a key is for is not dangerous."""
-        mgr.set_description("dangerous", "Explained better.", by="alice@example.com")
+        mgr.set_description("dangerous", "Explained better.", by="alice")
         assert mgr.list_all()["dangerous"]["doc"] == "Explained better."
 
 
