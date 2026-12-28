@@ -101,4 +101,4 @@ class TestPatchesReadme:
     def test_it_says_never_to_patch_an_own_table_and_where_the_fields_go(self):
         text = self.readme()
         assert "Never patch a table your own plugin owns" in text
-        assert "schemas/<Table>.json" in text and "plan`/`migrate` refuse" in text
+        assert "schemas/<table>.json" in text and "plan`/`migrate` refuse" in text
