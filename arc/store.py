@@ -44,14 +44,17 @@ committed write for free.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+import threading
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from . import permissions
-from .secrets import SecretsError, _fernet_from_mkey
+from .secrets import SecretsError, _fernet_from_mkey, reading_fernet
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS setting (
@@ -157,6 +160,22 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+# Every thread of a process shares the one connection, and with it the transaction: without this, the rollback of one
+# thread's failed write could take another's along.
+_write_lock = threading.RLock()
+
+
+@contextlib.contextmanager
+def _writing(conn: sqlite3.Connection) -> Iterator[None]:
+    """One write: saved whole, or undone whole when anything fails.
+
+    The undoing matters most for "database is locked" (another process is writing for longer than the 5 s busy
+    timeout). sqlite3 has opened a transaction by then, and leaves it open. This connection would go on reading the
+    store as it was at that moment, and never notice again what other processes save."""
+    with _write_lock, conn:  # `with conn` commits, or rolls back
+        yield
+
+
 def get_setting_typed(conn: sqlite3.Connection, key: str) -> tuple[str | None, bool, str | None]:
     """(value, is_secret, type) in ONE query, which is what get() needs on every read. value is always None for
     a secret row — the real value only ever comes back through reveal_secret(). type is the one a key added by
@@ -247,12 +266,12 @@ def broadcast_epoch() -> int:
 def ring(conn: sqlite3.Connection, name: str) -> None:
     """Send the broadcast `name`: its counter goes up by one."""
     global _broadcast_epoch
-    conn.execute(
-        "INSERT INTO broadcast (name, counter, sent_at) VALUES (?, 1, ?) "
-        "ON CONFLICT(name) DO UPDATE SET counter = counter + 1, sent_at = excluded.sent_at",
-        (name, _now()),
-    )
-    conn.commit()
+    with _writing(conn):
+        conn.execute(
+            "INSERT INTO broadcast (name, counter, sent_at) VALUES (?, 1, ?) "
+            "ON CONFLICT(name) DO UPDATE SET counter = counter + 1, sent_at = excluded.sent_at",
+            (name, _now()),
+        )
     _broadcast_epoch += 1
 
 
@@ -278,15 +297,15 @@ def set_plain(
     existing key keeps what it has (see _first_write)."""
     _bump_write_epoch()
     now = _now()
-    conn.execute(
-        "INSERT INTO setting(key, value, is_secret, updated_at, updated_by, "
-        "type, description, description_edited, description_by, description_at) "
-        "VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, is_secret=0, "
-        "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
-        (key, value, now, updated_by, *_first_write(type_, description, updated_by, now)),
-    )
-    conn.commit()
+    with _writing(conn):
+        conn.execute(
+            "INSERT INTO setting(key, value, is_secret, updated_at, updated_by, "
+            "type, description, description_edited, description_by, description_at) "
+            "VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, is_secret=0, "
+            "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+            (key, value, now, updated_by, *_first_write(type_, description, updated_by, now)),
+        )
 
 
 def declare_secret_key(conn: sqlite3.Connection, key: str) -> None:
@@ -299,13 +318,13 @@ def declare_secret_key(conn: sqlite3.Connection, key: str) -> None:
     it plain) is turned into a secret: leaving it plain would stop it being redacted. A row that holds a plain
     VALUE is left alone; declare() refuses that case before it gets here."""
     _bump_write_epoch()
-    conn.execute(
-        "INSERT INTO setting(key, value, is_secret, updated_at, updated_by) "
-        "VALUES (?, NULL, 1, ?, 'declare') "
-        "ON CONFLICT(key) DO UPDATE SET is_secret=1 WHERE is_secret=0 AND value IS NULL",
-        (key, _now()),
-    )
-    conn.commit()
+    with _writing(conn):
+        conn.execute(
+            "INSERT INTO setting(key, value, is_secret, updated_at, updated_by) "
+            "VALUES (?, NULL, 1, ?, 'declare') "
+            "ON CONFLICT(key) DO UPDATE SET is_secret=1 WHERE is_secret=0 AND value IS NULL",
+            (key, _now()),
+        )
 
 
 def set_secret(
@@ -319,24 +338,26 @@ def set_secret(
 ) -> None:
     """Store a secret. `type_` and `description` are the new key's own, as in set_plain."""
     _bump_write_epoch()
-    fernet = _fernet_from_mkey(mkey_path)
-    ciphertext = fernet.encrypt(value.encode("utf-8"))
     now = _now()
-    conn.execute(
-        "INSERT INTO setting(key, value, is_secret, updated_at, updated_by, "
-        "type, description, description_edited, description_by, description_at) "
-        "VALUES (?, NULL, 1, ?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value=NULL, is_secret=1, "
-        "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
-        (key, now, updated_by, *_first_write(type_, description, updated_by, now)),
-    )
-    conn.execute(
-        "INSERT INTO secret(key, ciphertext, updated_at, updated_by) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET ciphertext=excluded.ciphertext, "
-        "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
-        (key, ciphertext, now, updated_by),
-    )
-    conn.commit()
+    with _writing(conn):
+        # The write lock first, then the key: a key read before could be the old one by the time it is this write's
+        # turn, when a change of the master key was what it waited for (see masterkeycmd.perform_rotation).
+        conn.execute("BEGIN IMMEDIATE")
+        ciphertext = _fernet_from_mkey(mkey_path).encrypt(value.encode("utf-8"))
+        conn.execute(
+            "INSERT INTO setting(key, value, is_secret, updated_at, updated_by, "
+            "type, description, description_edited, description_by, description_at) "
+            "VALUES (?, NULL, 1, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=NULL, is_secret=1, "
+            "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+            (key, now, updated_by, *_first_write(type_, description, updated_by, now)),
+        )
+        conn.execute(
+            "INSERT INTO secret(key, ciphertext, updated_at, updated_by) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET ciphertext=excluded.ciphertext, "
+            "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+            (key, ciphertext, now, updated_by),
+        )
 
 
 def all_secret_values(conn: sqlite3.Connection, mkey_path: Path) -> list[str]:
@@ -352,8 +373,9 @@ def all_secret_values(conn: sqlite3.Connection, mkey_path: Path) -> list[str]:
     raising: redaction is best-effort by nature, and one bad row must not
     turn an ordinary 500 into a second, different failure."""
     values: list[str] = []
-    fernet = _fernet_from_mkey(mkey_path)
-    for (ciphertext,) in conn.execute("SELECT ciphertext FROM secret"):
+    rows = conn.execute("SELECT ciphertext FROM secret").fetchall()
+    fernet = reading_fernet(mkey_path)
+    for (ciphertext,) in rows:
         try:
             values.append(fernet.decrypt(ciphertext).decode("utf-8"))
         except (InvalidToken, UnicodeDecodeError):
@@ -388,8 +410,8 @@ def sync_applies(conn: sqlite3.Connection, labels: dict[str, str]) -> int:
     changed = [(label, key) for key, label in labels.items() if key in have and have[key] != label]
     if not changed:
         return 0
-    conn.executemany("UPDATE setting SET applies = ? WHERE key = ?", changed)
-    conn.commit()
+    with _writing(conn):
+        conn.executemany("UPDATE setting SET applies = ? WHERE key = ?", changed)
     return len(changed)
 
 
@@ -403,8 +425,8 @@ def sync_types(conn: sqlite3.Connection, types: dict[str, str]) -> int:
     changed = [(name, key) for key, name in types.items() if key in have and have[key] != name]
     if not changed:
         return 0
-    conn.executemany("UPDATE setting SET type = ? WHERE key = ?", changed)
-    conn.commit()
+    with _writing(conn):
+        conn.executemany("UPDATE setting SET type = ? WHERE key = ?", changed)
     return len(changed)
 
 
@@ -417,8 +439,8 @@ def sync_checked(conn: sqlite3.Connection, checked: dict[str, bool]) -> int:
     changed = [(1 if flag else 0, key) for key, flag in checked.items() if key in have and bool(have[key]) != flag]
     if not changed:
         return 0
-    conn.executemany("UPDATE setting SET checked = ? WHERE key = ?", changed)
-    conn.commit()
+    with _writing(conn):
+        conn.executemany("UPDATE setting SET checked = ? WHERE key = ?", changed)
     return len(changed)
 
 
@@ -442,7 +464,7 @@ def all_secrets(conn: sqlite3.Connection, mkey_path: Path) -> dict[str, str | Se
     if not rows:
         return {}  # no master key needed for a store with no secrets, as before
     try:
-        fernet = _fernet_from_mkey(mkey_path)
+        fernet = reading_fernet(mkey_path)
     except SecretsError as exc:
         return {key: exc for key, _ in rows}
     out: dict[str, str | SecretsError] = {}
@@ -454,7 +476,7 @@ def all_secrets(conn: sqlite3.Connection, mkey_path: Path) -> dict[str, str | Se
     return out
 
 
-def secrets_open_with(conn: sqlite3.Connection, fernet: Fernet) -> bool:
+def secrets_open_with(conn: sqlite3.Connection, fernet: Fernet | MultiFernet) -> bool:
     """True if EVERY stored secret decrypts with `fernet` (vacuously true for a store with none). Key
     rotation asks this before it changes anything, and again to tell a rotation that was interrupted."""
     for (ciphertext,) in conn.execute("SELECT ciphertext FROM secret"):
@@ -466,19 +488,22 @@ def secrets_open_with(conn: sqlite3.Connection, fernet: Fernet) -> bool:
 
 
 def rekey_secrets(conn: sqlite3.Connection, old: Fernet, new: Fernet) -> int:
-    """Re-encrypt every stored secret from `old` to `new` in ONE transaction and return how many there were.
+    """Re-encrypt every stored secret from `old` to `new` in ONE transaction and return how many there were. One that
+    `new` opens already is left as it is, so this can also finish what an earlier run began.
 
     All or nothing: the write lock is taken first (so no other process can change a secret between reading it
-    and writing it back), every row is decrypted before the first one is rewritten, and a row `old` cannot
-    open aborts the whole thing with nothing changed. The audit columns (`updated_at`, `updated_by`) are left
+    and writing it back), every row is decrypted before the first one is rewritten, and a row neither key
+    can open aborts the whole thing with nothing changed. The audit columns (`updated_at`, `updated_by`) are left
     alone: the value did not change, only how it is stored."""
-    if conn.in_transaction:
-        conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        rows = conn.execute("SELECT key, ciphertext FROM secret").fetchall()
-        reencrypted = []
-        for key, ciphertext in rows:
+    reencrypted = []
+    with _writing(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        for key, ciphertext in conn.execute("SELECT key, ciphertext FROM secret").fetchall():
+            try:
+                new.decrypt(ciphertext)
+                continue
+            except InvalidToken:
+                pass
             try:
                 plaintext = old.decrypt(ciphertext)
             except InvalidToken as exc:
@@ -487,10 +512,6 @@ def rekey_secrets(conn: sqlite3.Connection, old: Fernet, new: Fernet) -> int:
                 ) from exc
             reencrypted.append((new.encrypt(plaintext), key))
         conn.executemany("UPDATE secret SET ciphertext = ? WHERE key = ?", reencrypted)
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
     _bump_write_epoch()
     return len(reencrypted)
 
@@ -503,17 +524,17 @@ def reveal_secret(conn: sqlite3.Connection, mkey_path: Path, key: str) -> str | 
 
     It does NOT write an audit row. A caller that shows the value to a
     person records that explicitly with record_access()."""
-    row = conn.execute("SELECT ciphertext FROM secret WHERE key = ?", (key,)).fetchone()
-    if row is None:
-        return None
-    fernet = _fernet_from_mkey(mkey_path)
-    try:
-        plaintext = fernet.decrypt(row[0])
-    except InvalidToken as exc:
-        raise SecretsError(
-            f"Could not decrypt secret '{key}' — wrong master key, or the store is corrupt."
-        ) from exc
-    return plaintext.decode("utf-8")
+    for last in (False, True):
+        row = conn.execute("SELECT ciphertext FROM secret WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        try:
+            return reading_fernet(mkey_path).decrypt(row[0]).decode("utf-8")
+        except InvalidToken as exc:
+            if last:  # the first time, the master key may have been changed between the two reads
+                raise SecretsError(
+                    f"Could not decrypt secret '{key}' — wrong master key, or the store is corrupt."
+                ) from exc
 
 
 def record_access(conn: sqlite3.Connection, key: str, accessed_by: str | None) -> None:
@@ -521,11 +542,11 @@ def record_access(conn: sqlite3.Connection, key: str, accessed_by: str | None) -
     `key`, now. The only writer of secret_access_log. Call it from the one
     place that surfaces a secret to a person (`arc settings get --reveal`)
     — never from code that merely uses a secret."""
-    conn.execute(
-        "INSERT INTO secret_access_log(key, accessed_at, accessed_by) VALUES (?, ?, ?)",
-        (key, _now(), accessed_by),
-    )
-    conn.commit()
+    with _writing(conn):
+        conn.execute(
+            "INSERT INTO secret_access_log(key, accessed_at, accessed_by) VALUES (?, ?, ?)",
+            (key, _now(), accessed_by),
+        )
 
 
 def delete_key(conn: sqlite3.Connection, key: str) -> bool:
@@ -540,17 +561,17 @@ def delete_key(conn: sqlite3.Connection, key: str) -> bool:
     value, description = row
     if description is None:
         _bump_write_epoch()
-        conn.execute("DELETE FROM secret WHERE key = ?", (key,))
-        conn.execute("DELETE FROM setting WHERE key = ?", (key,))
-        conn.commit()
+        with _writing(conn):
+            conn.execute("DELETE FROM secret WHERE key = ?", (key,))
+            conn.execute("DELETE FROM setting WHERE key = ?", (key,))
         return True
     had_value = value is not None or secret_has_value(conn, key)
     if not had_value:
         return False
     _bump_write_epoch()
-    conn.execute("DELETE FROM secret WHERE key = ?", (key,))
-    conn.execute("UPDATE setting SET value = NULL, updated_at = ?, updated_by = 'delete' WHERE key = ?", (_now(), key))
-    conn.commit()
+    with _writing(conn):
+        conn.execute("DELETE FROM secret WHERE key = ?", (key,))
+        conn.execute("UPDATE setting SET value = NULL, updated_at = ?, updated_by = 'delete' WHERE key = ?", (_now(), key))
     return True
 
 
@@ -595,27 +616,27 @@ def sync_descriptions(conn: sqlite3.Connection, docs: dict[str, str]) -> int:
     changed = [(doc, key) for key, doc in docs.items() if key in have and not have[key][1] and have[key][0] != doc]
     if not new and not changed:
         return 0
-    conn.executemany(
-        "INSERT OR IGNORE INTO setting(key, value, is_secret, updated_at, updated_by, description) "
-        "VALUES (?, NULL, 0, ?, 'declare', ?)",
-        new,
-    )
-    conn.executemany("UPDATE setting SET description = ? WHERE key = ? AND description_edited = 0", changed)
-    conn.commit()
+    with _writing(conn):
+        conn.executemany(
+            "INSERT OR IGNORE INTO setting(key, value, is_secret, updated_at, updated_by, description) "
+            "VALUES (?, NULL, 0, ?, 'declare', ?)",
+            new,
+        )
+        conn.executemany("UPDATE setting SET description = ? WHERE key = ? AND description_edited = 0", changed)
     return len(new) + len(changed)
 
 
 def set_description(conn: sqlite3.Connection, key: str, text: str, by: str | None, *, create: bool = False) -> bool:
     """An administrator's description for `key`, kept with who and when. `create` adds the row first for a key that
     is declared but has never been copied in. False when there is no such key. Changes no value."""
-    if create:
-        _ensure_row(conn, key)
-    cursor = conn.execute(
-        "UPDATE setting SET description = ?, description_edited = 1, description_by = ?, description_at = ? "
-        "WHERE key = ?",
-        (text, by, _now(), key),
-    )
-    conn.commit()
+    with _writing(conn):
+        if create:
+            _ensure_row(conn, key)
+        cursor = conn.execute(
+            "UPDATE setting SET description = ?, description_edited = 1, description_by = ?, description_at = ? "
+            "WHERE key = ?",
+            (text, by, _now(), key),
+        )
     return cursor.rowcount == 1
 
 
@@ -623,16 +644,16 @@ def reset_description(conn: sqlite3.Connection, key: str, original: str | None, 
     """Back to the code's text (`original`, or none when the code declares none). A plain key that then has neither
     a value nor a description has no reason to keep its row, and loses it; a secret keeps its row so that it stays
     a secret. False when there is no such key."""
-    if create and original:
-        _ensure_row(conn, key)
-    cursor = conn.execute(
-        "UPDATE setting SET description = ?, description_edited = 0, description_by = NULL, description_at = NULL "
-        "WHERE key = ?",
-        (original or None, key),
-    )
-    if cursor.rowcount == 1 and not original:
-        conn.execute("DELETE FROM setting WHERE key = ? AND value IS NULL AND is_secret = 0 AND description IS NULL", (key,))
-    conn.commit()
+    with _writing(conn):
+        if create and original:
+            _ensure_row(conn, key)
+        cursor = conn.execute(
+            "UPDATE setting SET description = ?, description_edited = 0, description_by = NULL, description_at = NULL "
+            "WHERE key = ?",
+            (original or None, key),
+        )
+        if cursor.rowcount == 1 and not original:
+            conn.execute("DELETE FROM setting WHERE key = ? AND value IS NULL AND is_secret = 0 AND description IS NULL", (key,))
     return cursor.rowcount == 1
 
 

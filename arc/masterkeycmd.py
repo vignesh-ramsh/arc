@@ -19,8 +19,9 @@ What rotation changes, and what it cannot:
   * then `.arc/arc.mkey` is replaced. The new key is written next to it first (`arc.mkey.new`, mode 0600)
     and renamed over it afterwards, so a crash between the two steps leaves a file that the next
     `arc master-key rotate` recognises and finishes (or removes), instead of a store nobody can open;
-  * a request that reads a secret in the moment between the two steps can fail. That is accepted, and the
-    command says so before it asks to proceed. Nothing keeps the old key alive for readers;
+  * whoever reads a secret in the moment between the two steps finds the new key in `arc.mkey.new`
+    (secrets.reading_fernet), so nothing fails. Whoever SAVES one in that moment encrypts it with the old key;
+    after the rename a second look re-encrypts what was saved meanwhile;
   * values your OWN code encrypted with `arc.encrypt()` (in your own tables) are out of reach: arc cannot know
     where they are. They stay encrypted with the old key, which is why the old key is handed to the person at
     the end - to decrypt them with `arc.decrypt(token, key=bytes.fromhex(old_key))` and encrypt them again.
@@ -41,14 +42,13 @@ from rich.markup import escape
 
 from . import permissions, store
 from .runtime import find_project_root
-from .secrets import SecretsError, fernet_for_key, parse_master_key, read_master_key
+from .secrets import PENDING_NAME, SecretsError, fernet_for_key, parse_master_key, read_master_key
 
 console = Console()
 err_console = Console(stderr=True, style="bold red")
 
 app = typer.Typer(help="The master key that encrypts this project's secrets.", no_args_is_help=True)
 
-PENDING_NAME = "arc.mkey.new"
 MAX_PROMPT_ATTEMPTS = 3
 
 
@@ -103,29 +103,29 @@ def choose_master_key(key_file: Path | None, *, label: str = "Master key") -> tu
 
 def finish_interrupted_rotation(arc_dir: Path) -> str | None:
     """A previous rotation that stopped between committing the store and renaming the key leaves
-    `arc.mkey.new` behind. If the store now opens only with that key, put it in place; if the current key
-    still opens everything, the rotation never reached the store and the leftover is removed. Returns a line
-    to tell the person, or None when there was nothing left over."""
+    `arc.mkey.new` behind. If the store needs that key, put it in place (a secret saved since then has the
+    current key, and is re-encrypted first); if the current key still opens everything, the rotation never
+    reached the store and the leftover is removed. Returns a line to tell the person, or None when there was
+    nothing left over."""
     pending = arc_dir / PENDING_NAME
     if not pending.exists():
         return None
     mkey_path = arc_dir / "arc.mkey"
     conn = store.open_db(arc_dir / "arc.store.db")
-    current_opens = store.secrets_open_with(conn, fernet_for_key(read_master_key(mkey_path).hex()))
-    try:
-        pending_key = parse_master_key(pending.read_text())
-    except (OSError, SecretsError):
-        pending_opens, pending_key = False, ""
-    else:
-        pending_opens = store.secrets_open_with(conn, fernet_for_key(pending_key))
-    if pending_opens and not current_opens:
-        os.replace(pending, mkey_path)
-        return f"A rotation that had been interrupted was finished: {mkey_path} now holds the new key."
-    if current_opens:
+    current = fernet_for_key(read_master_key(mkey_path).hex())
+    if store.secrets_open_with(conn, current):
         pending.unlink()
         return f"Removed {pending}, left by a rotation that never reached the store."
+    try:
+        new = fernet_for_key(parse_master_key(pending.read_text()))
+        store.rekey_secrets(conn, current, new)
+    except (OSError, SecretsError):
+        pass
+    else:
+        os.replace(pending, mkey_path)
+        return f"A rotation that had been interrupted was finished: {mkey_path} now holds the new key."
     raise SecretsError(
-        f"{pending} exists but neither it nor {mkey_path} opens the stored secrets. Nothing was changed; "
+        f"{pending} exists but it and {mkey_path} together do not open the stored secrets. Nothing was changed; "
         "restore the key you used last from your own copy."
     )
 
@@ -157,7 +157,7 @@ def perform_rotation(
             wrote_old_key_file = True
         permissions.write_private_file(pending, new_hex)
         count = store.rekey_secrets(conn, fernet_for_key(old_hex), fernet_for_key(new_hex))
-    except (SecretsError, OSError) as exc:
+    except (SecretsError, OSError, sqlite3.Error) as exc:
         pending.unlink(missing_ok=True)
         if wrote_old_key_file and old_key_file is not None:
             old_key_file.unlink(missing_ok=True)
@@ -169,6 +169,13 @@ def perform_rotation(
             f"The secrets were re-encrypted but {mkey_path} could not be replaced ({exc}). Run "
             "`arc master-key rotate` again to finish: it will put the new key in place."
         ) from exc
+    try:
+        count += store.rekey_secrets(conn, fernet_for_key(old_hex), fernet_for_key(new_hex))
+    except (SecretsError, sqlite3.Error) as exc:
+        err_console.print(
+            escape(f"The master key was rotated, but a secret saved in the same moment may not open any more ({exc}). ")
+            + "Save that one again."
+        )
     return count
 
 
@@ -223,13 +230,13 @@ def rotate(
         conn = store.open_db(arc_dir / "arc.store.db")
         if not store.secrets_open_with(conn, old):
             raise SecretsError("The stored secrets do not open with the current master key; nothing was changed.")
-    except (SecretsError, OSError) as exc:
+    except (SecretsError, OSError, sqlite3.Error) as exc:
         raise _fail(str(exc)) from exc
 
     if not yes:
         console.print(
             "[bold yellow]Rotating the master key re-encrypts every stored secret while the system may be "
-            "running.\nA request that reads a secret during the switch can FAIL. Values your own code "
+            "running.\nValues your own code "
             "encrypted with arc.encrypt() are not re-encrypted: they stay readable only with the old key.[/bold yellow]"
         )
         if not typer.confirm("Rotate the master key now?", default=False):

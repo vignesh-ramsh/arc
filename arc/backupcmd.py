@@ -29,6 +29,7 @@ from __future__ import annotations
 import getpass
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
@@ -364,7 +365,7 @@ def _restore(
         conn = store.open_db(arc_dir / "arc.store.db")
         if not store.secrets_open_with(conn, fernet_for_key(site_key)):
             raise SecretsError("this project's stored secrets do not open with its own master key; fix that first")
-    except (SecretsError, OSError) as exc:
+    except (SecretsError, OSError, sqlite3.Error) as exc:
         raise _fail(str(exc)) from exc
     site_check = backup.key_check(site_key)
 

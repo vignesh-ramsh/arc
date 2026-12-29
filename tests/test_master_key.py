@@ -205,7 +205,7 @@ class TestRotate:
         monkeypatch.setattr(masterkeycmd, "interactive", lambda: True)
         result, flat = run("--key-file", str(key_file), input="y\n")
         assert result.exit_code == 0, result.output
-        assert "FAIL" in flat  # the warning came first
+        assert "not re-encrypted" in flat  # the warning came first
         assert old_hex in result.output.split()
         assert reveal(project, "api_token") == "token-value"
 

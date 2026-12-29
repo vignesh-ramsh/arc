@@ -150,6 +150,12 @@ class StaleConnection:
                 return iter(rows)
         return self._real.execute(sql, *args)
 
+    def __enter__(self):
+        return self._real.__enter__()
+
+    def __exit__(self, *error):
+        return self._real.__exit__(*error)
+
     def __getattr__(self, name):
         return getattr(self._real, name)
 

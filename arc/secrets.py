@@ -23,7 +23,7 @@ import base64
 import json
 from pathlib import Path
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 
 class SecretsError(RuntimeError):
@@ -105,6 +105,25 @@ def _fernet_from_mkey(mkey_path: Path) -> Fernet:
     fernet = Fernet(base64.urlsafe_b64encode(read_master_key(mkey_path)))
     _fernet_cache[mkey_path] = (cache_key, fernet)
     return fernet
+
+
+#: The new master key while it is being changed (`arc master-key rotate`), next to arc.mkey.
+PENDING_NAME = "arc.mkey.new"
+
+
+def reading_fernet(mkey_path: Path) -> Fernet | MultiFernet:
+    """What to READ the stored secrets with, after they were fetched: the master key and, while it is being changed,
+    the new one too. The secrets are encrypted with the new key a moment before its file takes the place of the old
+    one, and a process that reads them in that moment has to be able to.
+
+    The new key's file is looked at first: once it is gone, the old one has already been replaced. Never encrypt with
+    this."""
+    pending = mkey_path.with_name(PENDING_NAME)
+    try:
+        new = Fernet(base64.urlsafe_b64encode(read_master_key(pending)))
+    except (SecretsError, OSError):  # no change going on (or its file is not written yet)
+        return _fernet_from_mkey(mkey_path)
+    return MultiFernet([new, _fernet_from_mkey(mkey_path)])
 
 
 def load(secrets_path: Path, mkey_path: Path) -> dict[str, str]:
