@@ -49,7 +49,12 @@ class Run:
         self.reader.start()
         self.wait_for(self.answers, 60, "to answer")
         self.children = json.loads((self.root / ".arc" / "runtime" / "arc_run.children.json").read_text())
-        self.pids = {child["pid"] for child in self.children} | {p["pid"] for p in events.list_processes(self.root)}
+        # the gateway and its two workers, the job worker, the scheduler: on a busy computer the last ones come later
+        self.wait_for(lambda: len(self._find()) >= 5, 30, "to start all its processes")
+        self.pids = self._find()
+
+    def _find(self):
+        return {child["pid"] for child in self.children} | {p["pid"] for p in events.list_processes(self.root)}
 
     def _read(self):
         while not self.closing.is_set():
@@ -113,7 +118,6 @@ def start(project):
 
 def test_closing_the_terminal_stops_everything(start):
     run = start()
-    assert len(run.pids) >= 5  # the gateway and its two workers, the job worker, the scheduler
     run.close()
     run.proc.wait(timeout=20)
     run.wait_for(lambda: not run.left(), 10, "to stop its children")
