@@ -91,6 +91,8 @@ async def nightly(seconds=3):
 TRIAL_JOBS = '''"""Functions to run as a job, a command or a stream. Rows are named "<n>-a", "<n>-b", ..."""
 
 import asyncio
+import os
+import signal
 
 import arc
 import typer
@@ -146,6 +148,24 @@ async def slow(n):
     await add(n + "-a")
     await asyncio.sleep(4)
     await add(n + "-b")
+
+
+async def tries(n):
+    """How often the job `n` was started before."""
+    return await arc.pgdb.fetch_val("SELECT count(*) FROM trialorder WHERE number LIKE $1", n + "-try%")
+
+
+async def kills_its_process(n):
+    await add(f"{n}-try{await tries(n)}", new_transaction=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+async def works_the_third_time(n, after):
+    done = await tries(n)
+    await add(f"{n}-try{done}", new_transaction=True)
+    await add(n + "-a")
+    if done < 2:
+        raise arc.relay.RetryLater("not yet", after=after)
 
 
 async def idle_too_long(n):

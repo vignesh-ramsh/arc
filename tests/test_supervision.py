@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from arc.supervision import RestartPolicy, Supervisor
+from arc.supervision import RestartPolicy, Supervisor, stop_seconds
 
 
 class FakeProc:
@@ -253,3 +253,10 @@ class TestSupervisorGivesUpOnlyOnACrashLoop:
         clock.advance(120)  # stable for two minutes
         assert self.crash_and_restart(h, "w", clock) is None
         assert "gave_up" not in h.kinds()
+
+
+def test_a_worker_gets_the_time_to_hand_its_jobs_back():
+    """A worker waits for its running jobs first, and `arc run` outlives its workers, or it could not kill one that
+    hangs. All of it is over before the 30 s after which a service manager kills everything."""
+    assert stop_seconds("gateway") == stop_seconds("scheduler") == 10
+    assert 10 < stop_seconds("lineup-worker (default)") < stop_seconds("arc run") < 30

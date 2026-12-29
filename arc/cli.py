@@ -66,7 +66,7 @@ from .secrets import SecretsError
 from .settings import REDACTED, SettingsError, SettingsManager, cli_actor, set_process_actor
 from .status import status as _status_command
 from .stubs import stubs as _stubs_command
-from .supervision import Supervisor
+from .supervision import Supervisor, stop_seconds
 
 app = typer.Typer(name="arc", help="ARC kernel CLI", no_args_is_help=True)
 
@@ -1666,9 +1666,9 @@ def run_(
                     break
                 time.sleep(0.5)
         finally:
-            deadline = time.monotonic() + 10
+            told = time.monotonic()
             for role, proc in supervisor.processes():
-                remaining = max(0.0, deadline - time.monotonic())
+                remaining = max(0.0, told + stop_seconds(role) - time.monotonic())
                 try:
                     proc.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
@@ -2500,7 +2500,7 @@ def kill(
 ) -> None:
     """Manually stop every ARC process still running for this project — for
     when Ctrl-C on `arc run` didn't fully clean up (a request/WS connection
-    still draining past the 10s graceful window, or a `uv run arc run`
+    still draining past the graceful window, or a `uv run arc run`
     wrapper whose own pid isn't `arc run`'s real pid and never forwarded
     the signal to it).
 
@@ -2620,16 +2620,18 @@ def kill(
             _signal_one(pid, role, signal.SIGKILL)
     else:
         targets = [(pid, role) for pid, role in targets if _signal_one(pid, role, signal.SIGTERM)]
-        console.print("[dim]Waiting up to 10s for a graceful stop...[/dim]")
-        deadline = time.monotonic() + 10
+        longest = max((stop_seconds(role) for _pid, role in targets), default=0)
+        console.print(f"[dim]Waiting up to {longest:.0f}s for a graceful stop...[/dim]")
+        told = time.monotonic()
         remaining = [(pid, role) for pid, role in targets if _pid_alive(pid)]
-        while remaining and time.monotonic() < deadline:
+        while remaining:
+            for pid, role in [t for t in remaining if time.monotonic() >= told + stop_seconds(t[1])]:
+                remaining.remove((pid, role))
+                if events._process_matches(pid, started[pid]):
+                    console.print(f"  [yellow]didn't stop in time — killing[/yellow] pid {pid} ({role})")
+                    _signal_one(pid, role, signal.SIGKILL)
             time.sleep(0.5)
             remaining = [(pid, role) for pid, role in remaining if _pid_alive(pid)]
-        for pid, role in remaining:
-            if events._process_matches(pid, started[pid]):
-                console.print(f"  [yellow]didn't stop in time — killing[/yellow] pid {pid} ({role})")
-                _signal_one(pid, role, signal.SIGKILL)
 
     events.list_processes(root, prune=True)  # self-heals now-stale registry entries
     if not unknown:  # else they are the only trace of what was left alone

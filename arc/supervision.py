@@ -30,6 +30,15 @@ DEFAULT_MAX_CRASHES = 5
 DEFAULT_WINDOW_SECONDS = 60.0
 
 
+def stop_seconds(role: str) -> float:
+    """How long a process that was told to stop gets before it is killed. A job worker lets its running jobs finish
+    first, or puts them back into their queue (lineup's STOP_GRACE_SECONDS), and `arc run` itself ends after it. Below
+    the 30 s after which systemd and launchd kill everything."""
+    if role.startswith("arc run"):
+        return 28.0
+    return 25.0 if role.startswith("lineup-worker") else 10.0
+
+
 class Process(Protocol):
     pid: int
 
