@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any
 
 from . import permissions
+from .settings import at_least
 
 LOG_LEVEL_KEY = "log_level"
 LOG_MAX_BYTES_KEY = "log_max_bytes"
@@ -226,6 +227,14 @@ class SinkSettings:
     flush_seconds: float
 
 
+def _level(name: str) -> str:
+    """The name as logging knows it, whatever its case. ValueError when it is none."""
+    level = name.strip().upper()
+    if level not in logging.getLevelNamesMapping():
+        raise ValueError(f"{name!r} is not a level (use DEBUG, INFO, WARNING, ERROR or CRITICAL)")
+    return level
+
+
 def read_sink_settings(settings: Any) -> SinkSettings:
     level_name, max_bytes, backup_count = DEFAULT_LEVEL, DEFAULT_MAX_BYTES, DEFAULT_BACKUP_COUNT
     collector, flush_ms = True, DEFAULT_FLUSH_MS
@@ -237,6 +246,7 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             doc="How much detail goes into the logs: `DEBUG` (most), `INFO` (the default), `WARNING`, `ERROR` or "
             "`CRITICAL` (least).",
             applies="restart",
+            check=_level,
         )
         settings.declare(
             LOG_MAX_BYTES_KEY,
@@ -244,6 +254,7 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             default=DEFAULT_MAX_BYTES,
             doc="How big each log file may grow, in bytes, before it is rotated (default 10 MB).",
             applies="restart",
+            check=at_least(0, "0 means the default"),
         )
         settings.declare(
             LOG_BACKUP_COUNT_KEY,
@@ -252,6 +263,7 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             doc="How many old copies of each log file are kept after it is rotated. The default is 5. Older ones "
             "are deleted.",
             applies="restart",
+            check=at_least(0, "0 means the default"),
         )
         settings.declare(
             LOG_COLLECTOR_KEY,
@@ -270,8 +282,9 @@ def read_sink_settings(settings: Any) -> SinkSettings:
             "how long the collector gathers them before writing them out in one go. A bigger number means "
             "fewer writes but logs appear slightly later.",
             applies="restart",
+            check=at_least(0, "0 means the default"),
         )
-        level_name = settings.get(LOG_LEVEL_KEY) or DEFAULT_LEVEL
+        level_name = _level(settings.get(LOG_LEVEL_KEY) or DEFAULT_LEVEL)
         max_bytes = int(settings.get(LOG_MAX_BYTES_KEY) or DEFAULT_MAX_BYTES)
         backup_count = int(settings.get(LOG_BACKUP_COUNT_KEY) or DEFAULT_BACKUP_COUNT)
         collector = bool(settings.get(LOG_COLLECTOR_KEY))

@@ -791,17 +791,20 @@ def _login_zone(zone: str, rate: str, exempt: Sequence[str]) -> str:
 
 
 def _login_block(internal_port: int, zone: str, burst: int) -> str:
-    return f"""
-    # Per-address limit on /login (settings nginx_login_rate, nginx_login_burst, nginx_login_allow).
-    # This assumes nginx sees each visitor's real address; behind a CDN or another proxy configure
-    # real_ip first, or every visitor shares one allowance.
-    location = /login {{
+    limited = f"""{{
         limit_req zone={zone} burst={burst} nodelay;
         limit_req_status 429;
 
         proxy_pass http://127.0.0.1:{internal_port};
 {_PROXY_HEADERS}    }}
 """
+    return f"""
+    # Per-address limit on signing in (settings nginx_login_rate, nginx_login_burst, nginx_login_allow).
+    # /login/ too: the app answers it as /login, and what is below it takes a password or a code as well.
+    # This assumes nginx sees each visitor's real address; behind a CDN or another proxy configure
+    # real_ip first, or every visitor shares one allowance.
+    location = /login {limited}
+    location ^~ /login/ {limited}"""
 
 
 #: The gateway's own default for `gateway_max_body_bytes` (plugins/gateway), restated here because

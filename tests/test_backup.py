@@ -201,14 +201,73 @@ class TestCreate:
 
 
 class TestPruneAndGitignore:
+    @staticmethod
+    def old(directory, day, project="shop", key="k1"):
+        folder = directory / f"202001{day:02}T000000Z"
+        folder.mkdir()
+        (folder / "manifest.json").write_text(json.dumps({"project": project, "key_check": key}))
+        return folder
+
+    @staticmethod
+    def names(paths):
+        return sorted(p.name[6:8] for p in paths)
+
     def test_prune_keeps_the_newest_folders_and_only_touches_timestamped_ones(self, tmp_path):
-        for stamp in ("20200101T000000Z", "20200102T000000Z", "20200103T000000Z"):
-            (tmp_path / stamp).mkdir()
+        folders = [self.old(tmp_path, day) for day in (1, 2, 3)]
         (tmp_path / "keepme").mkdir()
         (tmp_path / "notes.txt").write_text("x")
-        gone = backup.prune(tmp_path, 1, protect=tmp_path / "20200103T000000Z")
-        assert sorted(p.name for p in gone) == ["20200101T000000Z", "20200102T000000Z"]
+        assert [self.names(paths) for paths in backup.prune(tmp_path, 1, written=folders[-1])] == [["01", "02"], []]
         assert sorted(p.name for p in tmp_path.iterdir()) == ["20200103T000000Z", "keepme", "notes.txt"]
+
+    def test_prune_never_counts_or_deletes_another_projects_backups(self, tmp_path):
+        self.old(tmp_path, 1)
+        self.old(tmp_path, 2, project="blog")
+        self.old(tmp_path, 3, project="blog")
+        mine = self.old(tmp_path, 4)
+        self.old(tmp_path, 5, project="blog")
+        assert [self.names(paths) for paths in backup.prune(tmp_path, 2, written=mine)] == [[], []]
+        assert [self.names(paths) for paths in backup.prune(tmp_path, 1, written=mine)] == [["01"], []]
+        assert self.names(tmp_path.iterdir()) == ["02", "03", "04", "05"]
+
+    def test_prune_leaves_backups_of_another_master_key_and_names_them(self, tmp_path):
+        self.old(tmp_path, 1, key="before")
+        self.old(tmp_path, 2)
+        mine = self.old(tmp_path, 3)
+        assert [self.names(paths) for paths in backup.prune(tmp_path, 1, written=mine)] == [["02"], ["01"]]
+        assert self.names(tmp_path.iterdir()) == ["01", "03"]
+
+    def test_prune_leaves_what_it_cannot_tell(self, tmp_path):
+        for day, manifest in enumerate((None, "", "[]", "{}", '{"project": "shop"', '{"key_check": "k1"}'), start=1):
+            folder = tmp_path / f"202001{day:02}T000000Z"
+            folder.mkdir()
+            if manifest is not None:
+                (folder / "manifest.json").write_text(manifest)
+        mine = self.old(tmp_path, 9)
+        assert backup.prune(tmp_path, 1, written=mine) == ([], [])
+        (mine / "manifest.json").unlink()  # not even its own: then nothing is certain
+        self.old(tmp_path, 8)
+        assert backup.prune(tmp_path, 1, written=mine) == ([], [])
+
+    def test_the_backup_just_written_is_never_deleted(self, tmp_path):
+        mine = self.old(tmp_path, 1)  # the clock went backwards
+        self.old(tmp_path, 2)
+        assert [self.names(paths) for paths in backup.prune(tmp_path, 1, written=mine)] == [[], []]
+
+    def test_a_line_is_added_on_a_line_of_its_own(self, tmp_path):
+        path = tmp_path / ".gitignore"
+        for before, after in ((None, "a\nb\n"), ("", "a\nb\n"), ("x\n", "x\na\nb\n"), ("x\n!.env", "x\n!.env\na\nb\n")):
+            path.unlink(missing_ok=True)
+            if before is not None:
+                path.write_text(before)
+            backup.add_lines(path, ["a", "b"])
+            assert path.read_text() == after
+        backup.add_lines(path, [])
+        assert path.read_text() == "x\n!.env\na\nb\n"
+
+    def test_a_gitignore_without_a_last_line_break_keeps_its_last_rule(self, source):
+        (source / ".gitignore").write_text("node_modules\n.env")
+        backup.ensure_gitignored(source, source / "backups")
+        assert (source / ".gitignore").read_text() == "node_modules\n.env\nbackups/*\n"
 
     def test_the_backups_folder_is_added_to_gitignore_once(self, source):
         (source / ".gitignore").write_text("logs/*\n")

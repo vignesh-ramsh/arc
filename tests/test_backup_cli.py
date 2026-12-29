@@ -306,13 +306,22 @@ class TestBackup:
         assert len(list(out.iterdir())) == 1 and backup_folders(instance) == []
 
     def test_keep_prunes_the_old_folders_but_not_the_new(self, instance, passfile):
-        base = instance / "backups"
-        for day in (1, 2, 3):
-            (base / f"2020010{day}T000000Z").mkdir(parents=True)
-        result = run("backup", "--passphrase-file", str(passfile), "--keep", "2")
+        assert run("backup", "--settings", "--passphrase-file", str(passfile)).exit_code == 0
+        (real,) = backup_folders(instance)
+        manifest = json.loads((real / "manifest.json").read_text())
+        shutil.rmtree(real)
+        for day, other in ((1, {"project": "another"}), (2, {"key_check": "0" * 32}), (3, {}), (4, {}), (5, {})):
+            folder = real.with_name(f"2020010{day}T000000Z")
+            folder.mkdir()
+            (folder / "manifest.json").write_text(json.dumps({**manifest, **other}))
+        result = run("backup", "--settings", "--passphrase-file", str(passfile), "--keep", "2")
         assert result.exit_code == 0
         remaining = [p.name for p in backup_folders(instance)]
-        assert len(remaining) == 2 and remaining[0] == "20200103T000000Z" and remaining[1] > "2026"
+        assert [name[:8] for name in remaining[:3]] == ["20200101", "20200102", "20200105"]
+        assert len(remaining) == 4 and remaining[3] > "2026"
+        output = " ".join(result.output.split())
+        assert "--keep left 1 older backup(s) made with another master key: 20200102T000000Z" in output
+        assert "20200101" not in output  # another project's is none of its business
 
     def test_it_needs_a_project(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

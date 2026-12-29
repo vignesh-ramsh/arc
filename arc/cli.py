@@ -52,6 +52,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import deploy, permissions, registry, sizing, store, update as update_module
+from .backup import add_lines
 from .backupcmd import backup_command as _backup_command, restore_command as _restore_command
 from .deploy_settings import GATEWAY_WORKERS_KEY, LINEUP_QUEUES_KEY, LINEUP_WORKERS_KEY, RESTART_COMMAND_KEY
 from .doctor import doctor as _doctor_command
@@ -314,10 +315,7 @@ def init(
     ]
     gitignore_path = root / ".gitignore"
     existing = gitignore_path.read_text().splitlines() if gitignore_path.exists() else []
-    with gitignore_path.open("a") as f:
-        for entry in gitignore_entries:
-            if entry not in existing:
-                f.write(entry + "\n")
+    add_lines(gitignore_path, [entry for entry in gitignore_entries if entry not in existing])
 
     # --- .vscode/settings.json: type checking, so arc.relay's generated
     # overload stubs (arc stubs, see stubs.py's own docstring) actually show
@@ -1523,14 +1521,33 @@ def run_(
             console.is_terminal and console.color_system is not None and not console.no_color
         )
 
+        #: Set once the terminal is gone (its window was closed). Nothing is written to it from then on, but the
+        #: children's output is still read: one whose pipe is full stops at its next line.
+        no_terminal = threading.Event()
+
+        def _say(message: str) -> None:
+            if no_terminal.is_set():
+                return
+            try:
+                console.print(message)
+            except (OSError, ValueError, SystemExit):  # rich ends the program on a closed pipe: not before the children
+                no_terminal.set()
+
         def _stream(role: str, proc: "subprocess.Popen[str]") -> None:
             assert proc.stdout is not None
             out = console.file
             for line in proc.stdout:
+                if no_terminal.is_set():
+                    continue
                 rendered = _format_child_line(role, line.rstrip(), color=relay_color)
-                with relay_lock:  # one whole line at a time across the relay threads
-                    out.write(rendered)
-                    out.flush()
+                try:
+                    with relay_lock:  # one whole line at a time across the relay threads
+                        out.write(rendered)
+                        out.flush()
+                except (OSError, ValueError):
+                    no_terminal.set()
+
+        start_times: dict[int, int | None] = {}  # of each child, by pid: how `arc kill` knows it again
 
         def _spawn(role: str, argv: list[str]) -> "subprocess.Popen[str]":
             proc = subprocess.Popen(
@@ -1540,6 +1557,7 @@ def run_(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
                 bufsize=1,
                 # Its own session (POSIX setsid), not arc run's process
                 # group — two things this buys us. (1) A force-kill below
@@ -1558,6 +1576,7 @@ def run_(
                 # that and the terminal hitting them independently.
                 start_new_session=True,
             )
+            start_times[proc.pid] = events._pid_start_time(proc.pid)
             t = threading.Thread(target=_stream, args=(role, proc), daemon=True)
             t.start()
             threads.append(t)
@@ -1577,19 +1596,21 @@ def run_(
         def _write_children() -> None:
             children_path.parent.mkdir(parents=True, exist_ok=True)
             children_path.write_text(
-                json.dumps([{"pid": p.pid, "role": r} for r, p in supervisor.processes()])
+                json.dumps(
+                    [{"pid": p.pid, "role": r, "start_time": start_times.get(p.pid)} for r, p in supervisor.processes()]
+                )
             )
 
         def _on_event(kind: str, role: str, **info: Any) -> None:
             if kind == "restarting":
-                console.print(
+                _say(
                     f"[yellow]arc run: '{role}' exited unexpectedly (code {info['code']}) — "
                     f"restarting it in {info['delay']:.0f}s; everything else keeps running.[/yellow]"
                 )
             elif kind == "restarted":
-                console.print(f"[dim]arc run: '{role}' restarted (pid {info['pid']}).[/dim]")
+                _say(f"[dim]arc run: '{role}' restarted (pid {info['pid']}).[/dim]")
             elif kind == "gave_up":
-                console.print(
+                _say(
                     f"[bold red]arc run: '{role}' crashed {info['crashes']} times within "
                     f"{info['window']:.0f}s (last exit code {info['code']}) — giving up and "
                     f"stopping the rest.[/bold red]"
@@ -1624,13 +1645,17 @@ def run_(
             if stopping.is_set():
                 return
             stopping.set()
-            console.print("[dim]arc run: stopping...[/dim]")
             for _role, proc in supervisor.processes():
                 if proc.poll() is None:
                     proc.terminate()
+            _say("[dim]arc run: stopping...[/dim]")  # last: it may fail, and the children must stop all the same
 
         signal.signal(signal.SIGINT, _shutdown)
         signal.signal(signal.SIGTERM, _shutdown)
+        # The terminal window was closed. The children are in sessions of their own, so nothing else tells them.
+        # `nohup arc run` has the signal ignored already, and stays that way.
+        if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, _shutdown)
 
         try:
             while not stopping.is_set():
@@ -1647,7 +1672,7 @@ def run_(
                 try:
                     proc.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
-                    console.print(
+                    _say(
                         f"[yellow]arc run: '{role}' didn't stop in time — killing.[/yellow]"
                     )
                     # killpg, not proc.kill() — see _spawn's start_new_session
@@ -2491,22 +2516,40 @@ def kill(
         not just that one pid, is what actually reaches Granian's own pool
         of worker processes underneath the "gateway" entry.
 
-    Every pid is re-verified alive immediately before signaling — never a
-    fuzzy `ps`/pattern match against process names, which risks hitting
-    something unrelated that happens to match. Safe to run with nothing
-    left to kill; it just reports that and exits."""
+    A pid alone does not say which program it is: once an ARC process has
+    ended (a crash, a restart of the machine), the system may give its number
+    to any other program. So each pid was written down with the moment its
+    process started, and is signaled only while both still match: checked
+    now, again after the question (which may wait for hours), and again
+    before a SIGKILL. A pid with no such moment is named and left alone.
+    Never a fuzzy `ps`/pattern match against process names, which risks
+    hitting something unrelated that happens to match. Safe to run with
+    nothing left to kill; it just reports that and exits."""
+    from . import events
+
     root = find_project_root()
 
     targets: list[tuple[int, str]] = []
+    started: dict[int, int] = {}  # pid -> when its process started
+    unknown: dict[int, str] = {}
+
+    def _add(pid: int, role: str, start_time: Any) -> None:
+        if pid in started or not events._process_matches(pid, start_time):
+            return
+        if start_time is None:
+            unknown[pid] = role
+        else:
+            unknown.pop(pid, None)  # another file knows more about it
+            started[pid] = start_time
+            targets.append((pid, role))
 
     lock_path = root / ".arc" / "runtime" / "arc_run.lock"
     if lock_path.is_file():
         try:
-            pid = int(json.loads(lock_path.read_text())["pid"])
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
-            pid = None
-        if pid is not None and _pid_alive(pid):
-            targets.append((pid, "arc run (orchestrator)"))
+            info = json.loads(lock_path.read_text())
+            _add(int(info["pid"]), "arc run (orchestrator)", info.get("start_time"))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
     children_path = root / ".arc" / "runtime" / "arc_run.children.json"
     if children_path.is_file():
@@ -2514,15 +2557,11 @@ def kill(
             children = json.loads(children_path.read_text())
         except (OSError, json.JSONDecodeError):
             children = []
-        seen = {pid for pid, _ in targets}
         for c in children:
             try:
-                pid = int(c["pid"])
+                _add(int(c["pid"]), f"{c.get('role', '?')} (process group)", c.get("start_time"))
             except (ValueError, KeyError, TypeError):
                 continue
-            if pid not in seen and _pid_alive(pid):
-                targets.append((pid, f"{c.get('role', '?')} (process group)"))
-                seen.add(pid)
 
     # Third source, and the only one an instance started before this
     # command existed still has: the same per-process registry `arc ps`
@@ -2533,18 +2572,14 @@ def kill(
     # a still-alive Granian MASTER with all its registered workers already
     # gone (rare, and the master usually follows once every worker under it
     # has — nothing else here is watching for that specific case).
-    from . import events
-
-    seen = {pid for pid, _ in targets}
     for p in events.list_processes(root, prune=True):
-        try:
-            pid = int(p["pid"])
-        except (ValueError, KeyError, TypeError):
-            continue
-        if pid not in seen and _pid_alive(pid):
-            targets.append((pid, p.get("role", "?")))
-            seen.add(pid)
+        _add(int(p["pid"]), p.get("role", "?"), p.get("start_time"))
 
+    for pid, role in unknown.items():
+        console.print(
+            f"[yellow]Left alone:[/yellow] pid {pid} ({role}) was written down without the moment it started, so it "
+            f"may be another program by now. See what it is with `ps -p {pid}`, and stop it with `kill {pid}` if it is ARC."
+        )
     if not targets:
         console.print("[dim]No ARC processes found for this project — nothing to kill.[/dim]")
         return
@@ -2559,11 +2594,15 @@ def kill(
         console.print("[dim]Aborted — nothing killed.[/dim]")
         return
 
-    def _signal_one(pid: int, role: str, sig: int) -> None:
+    def _signal_one(pid: int, role: str, sig: int) -> bool:
+        """Whether there may be something left to wait for."""
         # A "(process group)" target's pid IS its group id (start_new_session
         # in arc run's own _spawn) — killpg reaches any children it has of
         # its own (Granian's worker pool); the orchestrator itself is a
         # single process, plain kill() is correct and sufficient for it.
+        if not events._process_matches(pid, started[pid]):
+            console.print(f"  [dim]already gone[/dim] pid {pid} ({role})")
+            return False
         try:
             if role.endswith("(process group)"):
                 os.killpg(pid, sig)
@@ -2574,13 +2613,13 @@ def kill(
             console.print(f"  [dim]already gone[/dim] pid {pid} ({role})")
         except OSError as exc:
             console.print(f"  [red]failed[/red] pid {pid} ({role}): {exc}")
+        return True
 
     if force:
         for pid, role in targets:
             _signal_one(pid, role, signal.SIGKILL)
     else:
-        for pid, role in targets:
-            _signal_one(pid, role, signal.SIGTERM)
+        targets = [(pid, role) for pid, role in targets if _signal_one(pid, role, signal.SIGTERM)]
         console.print("[dim]Waiting up to 10s for a graceful stop...[/dim]")
         deadline = time.monotonic() + 10
         remaining = [(pid, role) for pid, role in targets if _pid_alive(pid)]
@@ -2588,12 +2627,14 @@ def kill(
             time.sleep(0.5)
             remaining = [(pid, role) for pid, role in remaining if _pid_alive(pid)]
         for pid, role in remaining:
-            console.print(f"  [yellow]didn't stop in time — killing[/yellow] pid {pid} ({role})")
-            _signal_one(pid, role, signal.SIGKILL)
+            if events._process_matches(pid, started[pid]):
+                console.print(f"  [yellow]didn't stop in time — killing[/yellow] pid {pid} ({role})")
+                _signal_one(pid, role, signal.SIGKILL)
 
     events.list_processes(root, prune=True)  # self-heals now-stale registry entries
-    lock_path.unlink(missing_ok=True)
-    children_path.unlink(missing_ok=True)
+    if not unknown:  # else they are the only trace of what was left alone
+        lock_path.unlink(missing_ok=True)
+        children_path.unlink(missing_ok=True)
     console.print("[bold green]Done.[/bold green]")
 
 

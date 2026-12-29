@@ -60,6 +60,7 @@ from __future__ import annotations
 import getpass
 import hashlib
 import logging
+import math
 import os
 import re
 import socket
@@ -201,6 +202,21 @@ def _default_matches_type(default: Any, type_: type) -> bool:
     if type_ is float:
         return isinstance(default, (int, float))
     return isinstance(default, type_)
+
+
+def at_least(lowest: float, note: str = "") -> Callable[[str], None]:
+    """A `check` for declare(): a number that may not be lower than `lowest`. `note` ends the refusal, to say what
+    `lowest` means. Text that is no number at all is left to the key's type, which says so."""
+
+    def check(text: str) -> None:
+        try:
+            number = float(text)
+        except ValueError:
+            return
+        if not lowest <= number < math.inf:
+            raise ValueError(f"{text.strip()} is not allowed, it must be {lowest} or more" + (f" ({note})" if note else ""))
+
+    return check
 
 
 _MISSING = object()
@@ -893,7 +909,10 @@ class SettingsManager:
         return spec is not None and spec.operator_only
 
     def delete(self, key: str, operator: bool = False) -> bool:
-        self._require_operator(key, self._declared_specs.get(key), operator)
+        spec = self._declared_specs.get(key)
+        self._require_operator(key, spec, operator)
+        if spec is not None and spec.default is not None:
+            self._check_format(key, str(spec.default), spec)  # what deleting the value puts back
         self._value_cache.pop(key, None)  # same reasoning as set() above
         deleted = store.delete_key(self._conn, key)
         self._after_write()

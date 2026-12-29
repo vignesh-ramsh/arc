@@ -32,6 +32,16 @@ SERVER_TIMEZONE_KEY = "arc_server_timezone"
 DEFAULT_SERVER_TIMEZONE = "UTC"
 
 
+def _zone(name: str) -> ZoneInfo:
+    """The zone of that name (none given: the default). ValueError when there is none."""
+    try:
+        return ZoneInfo(name or DEFAULT_SERVER_TIMEZONE)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:  # OSError: "Asia" is a folder of zones
+        raise ValueError(
+            f"{name!r} is not a recognized IANA timezone name (e.g. 'UTC', 'Asia/Kolkata', 'America/New_York')"
+        ) from exc
+
+
 def declare(kernel: Any) -> None:
     """Called once from arc.runtime.boot(), before any plugin's own
     register() runs — so every plugin, whatever order it loads in, can
@@ -47,6 +57,7 @@ def declare(kernel: Any) -> None:
         "applies after a restart and the two never disagree."
         ),
         applies="restart",
+        check=_zone,
     )
 
 
@@ -59,15 +70,11 @@ def server_timezone() -> ZoneInfo:
     "today" was until the next restart. Raises
     SettingsError (naming the bad value, with a fix command) if it isn't a
     real IANA zone name."""
-    name = _settings.get(SERVER_TIMEZONE_KEY) or DEFAULT_SERVER_TIMEZONE
     try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
+        return _zone(_settings.get(SERVER_TIMEZONE_KEY))
+    except ValueError as exc:
         raise SettingsError(
-            f"'{SERVER_TIMEZONE_KEY}' is set to {name!r}, which is not a "
-            f"recognized IANA timezone name (e.g. 'UTC', 'Asia/Kolkata', "
-            f"'America/New_York') — fix it with `arc settings set "
-            f"{SERVER_TIMEZONE_KEY} <name>`."
+            f"'{SERVER_TIMEZONE_KEY}': {exc} — fix it with `arc settings set {SERVER_TIMEZONE_KEY} <name>`."
         ) from exc
 
 

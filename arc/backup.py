@@ -509,14 +509,31 @@ def create(
     return final, manifest
 
 
-def prune(directory: Path, keep: int, *, protect: Path | None = None) -> list[Path]:
-    """Delete all but the newest `keep` backup folders in `directory` (by name: the timestamp sorts).
-    Only folders named like ours; never `protect` (the one just written). Returns what was deleted."""
-    found = sorted(p for p in directory.iterdir() if p.is_dir() and STAMP_PATTERN.fullmatch(p.name))
-    doomed = [p for p in found[: max(0, len(found) - keep)] if p != protect]
+def prune(directory: Path, keep: int, *, written: Path) -> tuple[list[Path], list[Path]]:
+    """Delete all but the newest `keep` backups of one project in `directory` (by name: the timestamp sorts).
+    `written`, the backup just made, says which project: several may share the folder, and only backups whose manifest
+    has the same project name AND the same master key are counted or touched; `written` itself never is. Returns what
+    was deleted, and this project's backups made with another master key: those are left for a person to delete, since
+    a restore from them needs a key that this project no longer has."""
+    own = read_manifest(written) or {}
+    found, other_key = [], []
+    for path in sorted(p for p in directory.iterdir() if p.is_dir() and STAMP_PATTERN.fullmatch(p.name)):
+        manifest = read_manifest(path)
+        if manifest is None or not own or manifest.get("project") != own.get("project"):
+            continue
+        (found if manifest.get("key_check") == own.get("key_check") else other_key).append(path)
+    doomed = [p for p in found[: max(0, len(found) - keep)] if p.name != written.name]
     for path in doomed:
         shutil.rmtree(path)
-    return doomed
+    return doomed, other_key
+
+
+def add_lines(path: Path, lines: list[str]) -> None:
+    """Add `lines` to the end of a text file (created if there is none), each on a line of its own even when the last
+    line there has no line break yet."""
+    text = path.read_text() if path.exists() else ""
+    with path.open("a") as handle:
+        handle.write(("\n" if lines and text and not text.endswith("\n") else "") + "".join(line + "\n" for line in lines))
 
 
 def ensure_gitignored(project_root: Path, directory: Path) -> bool:
@@ -532,8 +549,7 @@ def ensure_gitignored(project_root: Path, directory: Path) -> bool:
     lines = {line.strip() for line in gitignore.read_text().splitlines()}
     if {relative, relative + "/", relative + "/*", "/" + relative, "/" + relative + "/"} & lines:
         return False
-    with gitignore.open("a") as handle:
-        handle.write(f"{relative}/*\n")
+    add_lines(gitignore, [f"{relative}/*"])
     return True
 
 

@@ -58,14 +58,15 @@ class TestParseMetricsAllow:
 
 
 class TestTheLoginLimit:
-    def test_the_site_declares_a_zone_and_applies_it_to_login_only(self):
+    def test_the_site_declares_a_zone_and_applies_it_to_signing_in_only(self):
         text = conf()
         assert "limit_req_zone $binary_remote_addr zone=arc_login_shop:10m rate=10r/s;" in text
-        start = text.index("location = /login {")
-        block = text[start : text.index("    }\n", start)]
-        assert "limit_req zone=arc_login_shop burst=50 nodelay;" in block and "limit_req_status 429;" in block
-        assert "proxy_pass http://127.0.0.1:8001;" in block
-        assert text.count("limit_req zone=") == 1  # nothing else is limited
+        for location in ("location = /login {", "location ^~ /login/ {"):
+            start = text.index(location)
+            block = text[start : text.index("    }\n", start)]
+            assert "limit_req zone=arc_login_shop burst=50 nodelay;" in block and "limit_req_status 429;" in block
+            assert "proxy_pass http://127.0.0.1:8001;" in block
+        assert text.count("limit_req zone=") == 2  # nothing else is limited
 
     def test_the_zone_is_named_after_the_site_so_two_sites_never_collide(self):
         a = conf(site="arc-shop")
@@ -187,9 +188,7 @@ def can_use_second_loopback_address() -> bool:
         return False
 
 
-@pytest.mark.skipif(shutil.which("nginx") is None, reason="nginx is not installed")
-@pytest.mark.skipif(not can_use_second_loopback_address(), reason="needs 127.0.0.2 as a second client address")
-class TestAgainstARealNginx:
+class PrivateNginx:
     @pytest.fixture
     def running(self, tmp_path):
         """start(metrics_allow) -> function (source_ip, path) -> (status, body) against a private nginx."""
@@ -263,6 +262,29 @@ class TestAgainstARealNginx:
             proc.wait(timeout=5)
         backend.shutdown()
 
+
+@pytest.mark.skipif(shutil.which("nginx") is None, reason="nginx is not installed")
+class TestOneVisitorOnARealNginx(PrivateNginx):
+    @pytest.mark.parametrize("path", ["/login", "/login/", "/login//", "//login/", "/login/verify-mfa", "/login/terminate-session", "/%6cogin/"])
+    def test_every_way_to_send_a_password_is_limited(self, running, path):
+        get = running(login_rate="2r/s", login_burst=3)
+        statuses = [get("127.0.0.1", path, "POST")[0] for _ in range(20)]
+        assert 3 <= statuses.count(200) <= 6 and set(statuses) == {200, 429}, statuses
+
+    def test_they_share_one_allowance(self, running):
+        get = running(login_rate="2r/s", login_burst=3)
+        paths = ["/login", "/login/", "/login/verify-mfa", "/login/terminate-session"] * 5
+        assert [get("127.0.0.1", path, "POST")[0] for path in paths].count(200) <= 6
+
+    def test_the_app_gets_the_path_as_it_was_and_other_pages_are_not_limited(self, running):
+        get = running(login_rate="2r/s", login_burst=3)
+        assert get("127.0.0.1", "/login/verify-mfa") == (200, "backend saw /login/verify-mfa")
+        assert {get("127.0.0.1", path)[0] for path in ("/", "/loginx", "/authn/login/") * 10} == {200}
+
+
+@pytest.mark.skipif(shutil.which("nginx") is None, reason="nginx is not installed")
+@pytest.mark.skipif(not can_use_second_loopback_address(), reason="needs 127.0.0.2 as a second client address")
+class TestAgainstARealNginx(PrivateNginx):
     def test_this_machine_may_read_metrics_and_other_addresses_may_not(self, running):
         get = running()
         assert get("127.0.0.1", "/metrics") == (200, "backend saw /metrics")

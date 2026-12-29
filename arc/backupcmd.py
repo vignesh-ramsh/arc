@@ -221,8 +221,14 @@ def backup_command(
         "There is no way to recover a forgotten passphrase.[/dim]"
     )
     if keep is not None:
-        for gone in backup.prune(base, keep, protect=folder):
+        removed, other_key = backup.prune(base, keep, written=folder)
+        for gone in removed:
             console.print(f"[dim]removed old backup {gone.name}[/dim]")
+        if other_key:
+            console.print(
+                f"[yellow]--keep left {len(other_key)} older backup(s) made with another master key: "
+                f"{', '.join(path.name for path in other_key)}. Delete them yourself once you no longer need them.[/yellow]"
+            )
 
 
 # --------------------------------------------------------------------------- #
