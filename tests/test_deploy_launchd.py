@@ -293,6 +293,8 @@ class TestTheCommands:
         monkeypatch.setattr(cli, "_find_arc_bin", lambda: "/x/arc")
         monkeypatch.setattr(deploy, "dev_scope", lambda: launchd.scope)
         monkeypatch.setattr(deploy, "enable_linger", lambda user: pytest.fail("linger is a Linux thing"))
+        none = Scope("system", launchd.dir.with_name("none"), ("launchctl",), "", kind="launchd")
+        monkeypatch.setattr(deploy, "machine_scope", lambda: none)  # never this machine's own
         return project
 
     def test_enable_starts_everything_and_sets_an_os_specific_restart_command(self, env, launchd):
@@ -319,11 +321,48 @@ class TestTheCommands:
         assert result.exit_code == 0, result.output
         assert len([c for c in launchd.calls if c[0] == "kickstart"]) == len(launchd.loaded)
 
-    def test_deploy_prod_says_it_is_linux_only_instead_of_failing_on_systemctl(self, env, monkeypatch):
+    def test_prod_runs_as_launch_agents_too(self, env, launchd):
+        result = CliRunner().invoke(cli.app, ["deploy", "prod"])
+        assert result.exit_code == 0, result.output
+        assert launchd.loaded and "when you log in, not at power-on" in " ".join(result.output.split())
+        assert SettingsManager(env / ".arc").get("restart_command") == f"/x/arc deploy restart --name arc-{env.name}"
+
+    def test_deploy_site_says_it_is_linux_only_instead_of_failing_on_nginx(self, env, monkeypatch):
         monkeypatch.setattr(cli.sys, "platform", "darwin")
         monkeypatch.setattr(deploy, "require_root", lambda: pytest.fail("must stop before anything else"))
-        result = CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--yes"])
-        assert result.exit_code == 1 and "Linux only" in result.output and "deploy dev --enable" in result.output
+        result = CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--yes"])
+        assert result.exit_code == 1 and "Linux only" in result.output and "deploy prod" in result.output
+
+    def test_disable_services_unloads_and_deletes_them_all(self, env, launchd):
+        CliRunner().invoke(cli.app, ["deploy", "prod"])
+        other = launchd.dir / "com.example.other.plist"
+        other.write_text("not ours")
+        assert CliRunner().invoke(cli.app, ["disable", "services"], input="n\n").exit_code == 1
+        assert launchd.loaded
+        result = CliRunner().invoke(cli.app, ["disable", "services", "--yes"])
+        assert result.exit_code == 0, result.output
+        assert launchd.loaded == {} and launchd.names() == {other.name}
+
+    def test_daemons_of_the_system_need_root_and_stop_a_second_set(self, env, launchd, tmp_path, monkeypatch):
+        """LaunchDaemons made from our plists: root's files, the user's processes."""
+        CliRunner().invoke(cli.app, ["deploy", "prod"])
+        daemons = tmp_path / "LaunchDaemons"
+        launchd.dir.rename(daemons)
+        files = sorted(daemons.iterdir())
+        launchd.loaded.clear()
+        launchd.calls.clear()
+        scope = Scope("system", daemons, ("launchctl",), "", kind="launchd")
+        monkeypatch.setattr(deploy, "machine_scope", lambda: scope)
+
+        result = CliRunner().invoke(cli.app, ["deploy", "prod"])
+        assert result.exit_code == 1 and "sudo /x/arc disable services" in result.output and not launchd.loaded
+        result = CliRunner().invoke(cli.app, ["disable", "services", "--yes"])
+        assert result.exit_code == 0 and "only root can remove" in result.output and sorted(daemons.iterdir()) == files
+
+        monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+        assert CliRunner().invoke(cli.app, ["disable", "services", "--yes"]).exit_code == 0
+        assert list(daemons.iterdir()) == []
+        assert ("bootout", f"system/arc-{env.name}-gateway") in launchd.calls
 
     def test_deploy_restart_without_a_deployment_is_a_clear_error(self, env, launchd):
         result = CliRunner().invoke(cli.app, ["deploy", "restart"])

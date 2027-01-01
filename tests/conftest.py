@@ -12,6 +12,7 @@ Postgres-backed integration suite), not here.
 
 from __future__ import annotations
 
+import os
 import secrets as stdlib_secrets
 from collections.abc import Callable
 from pathlib import Path
@@ -44,6 +45,35 @@ def _reset_kernel():
     arc_runtime.shutdown()
     yield
     arc_runtime.shutdown()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_real_crontab(tmp_path_factory):
+    """`arc init` and `arc backup schedule` write to the crontab. No test may touch the real one: for the whole session a
+    stand-in comes first on PATH, for this process and those it starts."""
+    folder = tmp_path_factory.mktemp("cron")
+    tool, kept = folder / "crontab", folder / "kept"
+    tool.write_text(
+        f'''#!/bin/sh
+if [ "$1" = "-l" ]; then
+    [ -f "{kept}" ] && exec /bin/cat "{kept}"
+    echo "crontab: no crontab for you" >&2; exit 1
+fi
+exec /bin/cat > "{kept}"
+'''
+    )
+    tool.chmod(0o755)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+        yield kept
+
+
+@pytest.fixture
+def crontab(_no_real_crontab: Path):
+    """The file the stand-in keeps its lines in; none at first."""
+    _no_real_crontab.unlink(missing_ok=True)
+    yield _no_real_crontab
+    _no_real_crontab.unlink(missing_ok=True)
 
 
 @pytest.fixture

@@ -4,12 +4,14 @@ arc.backupcmd
 `arc backup` and `arc restore` - the command line over arc.backup (read that module's docstring for what a
 backup holds and how it is protected).
 
-    arc backup [--db] [--files] [--settings] [--out DIR] [--no-encrypt] [--keep N]
-        -> backups/<timestamp>/{db,files,settings}-<timestamp>.tar.zst.enc, key.enc, manifest.json
+    arc backup [--db] [--files] [--settings] [--logs] [--out DIR] [--no-encrypt] [--keep N]
+        -> backups/<timestamp>/{db,files,settings,logs}-<timestamp>.tar.zst.enc, key.enc, manifest.json
+    arc backup nightly | schedule
+        -> the same every night, from cron: see arc.nightly
 
-    arc restore [DB_FILE] [--files FILE] [--settings FILE] [--secrets] [--exclude KEY] [--force] ...
+    arc restore [DB_FILE] [--files FILE] [--settings FILE] [--logs FILE] [--secrets] [--exclude KEY] [--force] ...
         DB_FILE alone restores the database into the one this project is configured for (pgdb_dsn).
-        --files / --settings add (or, with no DB_FILE, are) the other parts. Secrets are never restored
+        --files / --settings / --logs add (or, with no DB_FILE, are) the other parts. Secrets are never restored
         unless --secrets says so.
 
 The master key decides how a restore goes, in this order:
@@ -28,10 +30,12 @@ from __future__ import annotations
 
 import getpass
 import os
+import re
 import shutil
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -123,10 +127,16 @@ def _human(n: float) -> str:
 # --------------------------------------------------------------------------- #
 # arc backup
 # --------------------------------------------------------------------------- #
+backup_app = typer.Typer(invoke_without_command=True)
+
+
+@backup_app.callback()
 def backup_command(
+    ctx: typer.Context,
     db: bool = typer.Option(False, "--db", help="Back up the database."),
     files: bool = typer.Option(False, "--files", help="Back up the filer's local files."),
     settings: bool = typer.Option(False, "--settings", help="Back up the settings store, config/ and arc.toml."),
+    logs: bool = typer.Option(False, "--logs", help="Back up everything in logs/."),
     out: Path = typer.Option(None, "--out", help="The folder to create the timestamped backup folder in. Default: backups/"),
     no_encrypt: bool = typer.Option(False, "--no-encrypt", help="Write plain .tar.zst files. They are readable by anyone who gets them."),
     passphrase_file: Path = typer.Option(
@@ -134,14 +144,34 @@ def backup_command(
     ),
     keep: int = typer.Option(None, "--keep", min=1, help="Afterwards delete all but the newest N backup folders in that directory."),
 ) -> None:
-    """Write a timestamped backup folder: the database, the files and the settings as separate encrypted,
-    compressed archives, plus key.enc (the master key, wrapped with a passphrase). With none of --db, --files
-    and --settings, all three are backed up. Never overwrites a backup."""
+    """Write a timestamped backup folder: the database, the files, the settings and the logs as separate encrypted,
+    compressed archives, plus key.enc (the master key, wrapped with a passphrase). With none of --db, --files,
+    --settings and --logs, all four are backed up. Never overwrites a backup."""
+    if ctx.invoked_subcommand is not None:
+        return
     root, mgr = _project()
-    explicit = [name for name, chosen in (("db", db), ("files", files), ("settings", settings)) if chosen]
-    scopes = explicit or list(backup.SCOPES)
+    explicit = [name for name, chosen in (("db", db), ("files", files), ("settings", settings), ("logs", logs)) if chosen]
     passphrase = _passphrase(passphrase_file, confirm=True)  # backup.create() refuses a short one, before dumping anything
+    base = out if out is not None else root / "backups"
+    folder, _ = make_backup(root, mgr, base, passphrase=passphrase, explicit=explicit, encrypt=not no_encrypt)
+    if keep is not None:
+        prune(base, keep, written=folder)
 
+
+def make_backup(
+    root: Path,
+    mgr: SettingsManager,
+    base: Path,
+    *,
+    passphrase: str,
+    explicit: Sequence[str] = (),
+    encrypt: bool = True,
+    count_rows: bool = False,
+) -> tuple[Path, dict[str, int] | None]:
+    """Make a backup in `base` and say so. Returns its folder and, with `count_rows`, how many rows each table had at
+    the moment the database was read (None without a database)."""
+    scopes = list(explicit or backup.SCOPES)
+    rows: dict[str, int] | None = None
     dump_database = database_name = None
     if "db" in scopes:
         pgdump = _pgdump()
@@ -157,7 +187,13 @@ def backup_command(
             except pgdump.DumpError as exc:
                 raise _fail(str(exc)) from exc
             database_name = pgdump.connection_args(dsn)[1]
-            dump_database = lambda path: pgdump.dump(dsn, path)  # noqa: E731
+
+            def dump_database(path: Path) -> None:
+                nonlocal rows
+                if count_rows:
+                    rows = pgdump.dump_and_count(dsn, path)
+                else:
+                    pgdump.dump(dsn, path)
 
     file_roots: list[backup.FileRoot] = []
     if "files" in scopes:
@@ -177,7 +213,6 @@ def backup_command(
     if not scopes:
         raise _fail("nothing to back up")
 
-    base = out if out is not None else root / "backups"
     try:
         import arc as arc_pkg
 
@@ -186,7 +221,7 @@ def backup_command(
             base,
             scopes=scopes,
             passphrase=passphrase,
-            encrypt=not no_encrypt,
+            encrypt=encrypt,
             project_name=_project_name(root),
             arc_version=getattr(arc_pkg, "__version__", "?"),
             plugins=_plugin_versions(root),
@@ -207,9 +242,11 @@ def backup_command(
         console.print(f"  {escape(name)}  ({record['kind']}, {_human(record['size'])})")
     for entry in manifest["files"]:
         console.print(f"  files {escape('[' + entry['label'] + ']')}: {entry['files']} ({_human(entry['bytes'])})")
+    if manifest["logs"]["files"]:
+        console.print(f"  logs: {manifest['logs']['files']} ({_human(manifest['logs']['bytes'])})")
     for warning in manifest["warnings"]:
         console.print(f"[yellow]warning:[/yellow] {escape(warning)}")
-    if no_encrypt:
+    if not encrypt:
         console.print(
             "[yellow]--no-encrypt: these archives are NOT encrypted, and a restore cannot tell if they were "
             "tampered with. They hold every row of the database, password hashes included: keep them private.[/yellow]"
@@ -221,15 +258,18 @@ def backup_command(
         "everything; without the passphrase (or the master key itself) the backup cannot be opened. "
         "There is no way to recover a forgotten passphrase.[/dim]"
     )
-    if keep is not None:
-        removed, other_key = backup.prune(base, keep, written=folder)
-        for gone in removed:
-            console.print(f"[dim]removed old backup {gone.name}[/dim]")
-        if other_key:
-            console.print(
-                f"[yellow]--keep left {len(other_key)} older backup(s) made with another master key: "
-                f"{', '.join(path.name for path in other_key)}. Delete them yourself once you no longer need them.[/yellow]"
-            )
+    return folder, rows
+
+
+def prune(base: Path, keep: int, *, written: Path) -> None:
+    removed, other_key = backup.prune(base, keep, written=written)
+    for gone in removed:
+        console.print(f"[dim]removed old backup {gone.name}[/dim]")
+    if other_key:
+        console.print(
+            f"[yellow]--keep left {len(other_key)} older backup(s) made with another master key: "
+            f"{', '.join(path.name for path in other_key)}. Delete them yourself once you no longer need them.[/yellow]"
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -291,6 +331,9 @@ def restore_command(
     database_file: Path = typer.Argument(None, help="The db-*.tar.zst[.enc] file: restore the database from it."),
     files: Path = typer.Option(None, "--files", help="Also (or only) restore the files from this files-*.tar.zst[.enc]."),
     settings: Path = typer.Option(None, "--settings", help="Also (or only) restore the settings from this settings-*.tar.zst[.enc]."),
+    logs: Path = typer.Option(
+        None, "--logs", help="Also (or only) unpack the logs from this logs-*.tar.zst[.enc] into restored-logs/, beside the live ones."
+    ),
     secrets: bool = typer.Option(
         False,
         "--secrets",
@@ -312,15 +355,15 @@ def restore_command(
 ) -> None:
     """Restore a backup into THIS project (run `arc init` first on a new machine, optionally with the same master key).
 
-    `arc restore DB` restores the database only, into the one pgdb_dsn names. Add `--files FILE` and/or
-    `--settings FILE` for those parts; with no DB file, they are restored alone. Secrets are skipped unless
+    `arc restore DB` restores the database only, into the one pgdb_dsn names. Add `--files FILE`, `--settings FILE`
+    and/or `--logs FILE` for those parts; with no DB file, they are restored alone. Secrets are skipped unless
     --secrets. The code (arc/, plugins/) is not in a backup: reinstall it from your repositories first.
     """
     root, mgr = _project()
     work = Path(tempfile.mkdtemp(dir=root / ".arc", prefix="restore-"))  # private (0700); removed whatever happens
     try:
         _restore(
-            root, mgr, work, database_file=database_file, files=files, settings=settings, secrets=secrets,
+            root, mgr, work, database_file=database_file, files=files, settings=settings, logs=logs, secrets=secrets,
             exclude=exclude, key_file=key_file, passphrase_file=passphrase_file, old_key_file=old_key_file,
             force=force, yes=yes, check=check,
         )
@@ -336,6 +379,7 @@ def _restore(
     database_file: Path | None,
     files: Path | None,
     settings: Path | None,
+    logs: Path | None,
     secrets: bool,
     exclude: list[str],
     key_file: Path | None,
@@ -347,10 +391,10 @@ def _restore(
 ) -> None:
     arc_dir = root / ".arc"
     archives: dict[str, Path] = {
-        kind: path for kind, path in (("db", database_file), ("files", files), ("settings", settings)) if path is not None
+        kind: path for kind, path in (("db", database_file), ("files", files), ("settings", settings), ("logs", logs)) if path is not None
     }
     if not archives:
-        raise _fail("say what to restore: a database file, --files FILE, or --settings FILE")
+        raise _fail("say what to restore: a database file, --files FILE, --settings FILE, or --logs FILE")
     for path in archives.values():
         if not path.is_file():
             raise _fail(f"{path} does not exist")
@@ -504,6 +548,15 @@ def _restore(
             + (f", {result.skipped} already there and left alone (--force overwrites)" if result.skipped else "")
             + "".join(f" | {escape(label)} -> {escape(str(path))}" for label, path in result.roots.items())
         )
+
+    if "logs" in archives:
+        folder = root / "restored-logs" / re.sub(r"[^0-9TZ-]", "-", str(scans["logs"].meta.get("created_at")))
+        try:
+            count = backup.extract_logs(archives["logs"], key, folder)
+        except backup.BackupError as exc:
+            raise _fail(f"logs: {exc}") from exc
+        backup.ensure_gitignored(root, root / "restored-logs")
+        console.print(f"[green]Logs unpacked:[/green] {count} files into {escape(str(folder))}. The live logs were not touched.")
 
     if "settings" in archives:
         try:

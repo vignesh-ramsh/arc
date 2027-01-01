@@ -205,7 +205,7 @@ class TestBackup:
         assert result.exit_code == 0, result.output
         (folder,) = backup_folders(instance)
         names = sorted(p.name for p in folder.iterdir())
-        assert [n.split("-")[0] for n in names if n.endswith(".enc") and n != "key.enc"] == ["db", "files", "settings"]
+        assert [n.split("-")[0] for n in names if n.endswith(".enc") and n != "key.enc"] == ["db", "files", "logs", "settings"]
         assert {"key.enc", "manifest.json"} <= set(names)
         assert ("dump", DSN) in pg.calls
         assert "Backup written" in flat(result) and "files [filer]: 2" in flat(result)
@@ -251,7 +251,7 @@ class TestBackup:
         result = run("backup", "--no-encrypt", "--passphrase-file", str(passfile))
         assert result.exit_code == 0 and "NOT encrypted" in flat(result)
         (folder,) = backup_folders(instance)
-        assert sorted(p.suffix for p in folder.glob("*-*.tar.zst")) == [".zst"] * 3
+        assert sorted(p.suffix for p in folder.glob("*-*.tar.zst")) == [".zst"] * 4
         assert (folder / "key.enc").exists()
 
     def test_the_backup_folder_is_kept_out_of_git(self, instance, passfile):
@@ -267,7 +267,7 @@ class TestBackup:
         SettingsManager(instance / ".arc").delete("pgdb_dsn")
         result = run("backup", "--passphrase-file", str(passfile))
         assert result.exit_code == 0 and "no database configured" in flat(result) and not pg.calls
-        assert sorted(p.name.split("-")[0] for p in backup_folders(instance)[0].glob("*.tar.zst.enc")) == ["files", "settings"]
+        assert sorted(p.name.split("-")[0] for p in backup_folders(instance)[0].glob("*.tar.zst.enc")) == ["files", "logs", "settings"]
 
     def test_asking_for_the_database_without_one_is_an_error(self, instance, passfile):
         SettingsManager(instance / ".arc").delete("pgdb_dsn")
@@ -666,4 +666,17 @@ class TestRestoreEverything:
 
     def test_the_manifest_is_valid_json_that_names_every_archive(self, made):
         manifest = json.loads((made.folder / "manifest.json").read_text())
-        assert set(manifest["archives"]) == {made.db.name, made.files.name, made.settings.name}
+        assert set(manifest["archives"]) == {made.db.name, made.files.name, made.settings.name, f"logs-{STAMP}.tar.zst.enc"}
+
+    def test_logs_go_beside_the_live_ones(self, site, passfile):
+        """The running system writes to logs/: a restore must not replace them under it."""
+        live = site / "logs" / "system.jsonl"
+        live.parent.mkdir(exist_ok=True)
+        live.write_text("then")
+        assert run("backup", "--logs", "--passphrase-file", str(passfile)).exit_code == 0
+        (archive,) = backup_folders(site)[0].glob("logs-*")
+        live.write_text("now")
+        result = run("restore", "--logs", str(archive), "--yes")
+        assert result.exit_code == 0, result.output
+        (restored,) = (site / "restored-logs").glob("*/system.jsonl")
+        assert (restored.read_text(), live.read_text()) == ("then", "now")

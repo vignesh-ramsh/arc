@@ -1,13 +1,14 @@
 """
 arc.backup
 -----------------
-Backups of an ARC project: three separate, compressed, encrypted archives in one timestamped folder.
+Backups of an ARC project: four separate, compressed, encrypted archives in one timestamped folder.
 
     backups/20261202T091500Z/
         db-20261202T091500Z.tar.zst.enc         the database (pg_dump custom format)
         files-20261202T091500Z.tar.zst.enc      the filer's local files
         settings-20261202T091500Z.tar.zst.enc   the settings store (secrets stay encrypted inside it),
                                                 config/*.toml, arc.toml and plugins.lock
+        logs-20261202T091500Z.tar.zst.enc       everything in logs/
         key.enc                                 the master key, wrapped with a passphrase (scrypt + AES-256-GCM)
         manifest.json                           what is in the folder, with a SHA-256 for every archive
 
@@ -27,7 +28,7 @@ The master key's fingerprint (`key_check`) is an HMAC of a fixed text under the 
 "this backup belongs to the key this site already has" from "it needs the old site's key" without trying to
 decrypt, and without revealing anything about the key.
 
-What is deliberately NOT in a backup: the code (arc/ and plugins/ are in your git repositories), logs and runtime
+What is deliberately NOT in a backup: the code (arc/ and plugins/ are in your git repositories), runtime
 state, `.venv`, and files kept in S3 or Crate (back those up on their own side).
 
 Restore reads each archive twice: once to authenticate and check every name and size (nothing is written
@@ -74,7 +75,8 @@ TOML = "state/arc.toml"
 LOCK = "state/plugins.lock"
 CONFIG = "config/"
 FILES = "files/"
-SCOPES = ("db", "files", "settings")
+LOGS = "logs/"
+SCOPES = ("db", "files", "settings", "logs")
 SUFFIX = ".tar.zst"
 ENCRYPTED_SUFFIX = ".enc"
 STAMP_FORMAT = "%Y%m%dT%H%M%SZ"
@@ -312,17 +314,19 @@ class _Writer:
         self.tar.addfile(info, _BytesSource(data))
         self.members[name] = len(data)
 
-    def add_file(self, name: str, path: Path) -> None:
-        stat_result = path.stat()
-        info = tarfile.TarInfo(name)
-        info.size, info.mode, info.mtime = stat_result.st_size, stat_result.st_mode & 0o777, int(stat_result.st_mtime)
+    def add_file(self, name: str, path: Path, *, growing: bool = False) -> int:
+        """`growing`: a log. That lines are added while it is read is no reason for a warning."""
         with open(path, "rb") as handle:
+            stat_result = os.fstat(handle.fileno())  # of the file that was opened, whatever its name is by now
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = stat_result.st_size, stat_result.st_mode & 0o777, int(stat_result.st_mtime)
             reader = _Reader(handle, stat_result.st_size)
             self.tar.addfile(info, reader)
             changed = reader.short or reader.grew()
-        if changed:
+        if changed and not growing:
             self.warnings.append(f"{path} changed while it was being backed up; the copy may be incomplete")
         self.members[name] = stat_result.st_size
+        return stat_result.st_size
 
 
 class _BytesSource:
@@ -364,6 +368,19 @@ def _snapshot_store(source: Path, destination: Path) -> None:
             dst.close()
     finally:
         src.close()
+
+
+def _newest_first(logs: Path) -> list[Path]:
+    """The log files, newest first. A rotation renames x to x.1 and x.1 to x.2: read in this order, a file renamed
+    meanwhile may be in the backup twice, but never missing."""
+    found = []
+    for path in logs.rglob("*"):
+        try:
+            if path.is_file() and not path.is_symlink() and path.name != ".gitkeep":
+                found.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    return [path for _, path in sorted(found, reverse=True)]
 
 
 def archive_name(kind: str, stamp: str, *, encrypted: bool) -> str:
@@ -483,6 +500,18 @@ def create(
                         writer.add_file(CONFIG + item.relative_to(config_dir).as_posix(), item)
             warnings += writer.warnings
             archives[path.name] = {"kind": "settings"}
+        log_summary = {"files": 0, "bytes": 0}
+        if "logs" in scopes:
+            path = work / archive_name("logs", stamp, encrypted=encrypt)
+            with _create_archive(path, master_key, encrypt=encrypt) as writer:
+                writer.add_bytes(META, _meta("logs", **common))
+                for item in _newest_first(project_root / "logs"):
+                    try:
+                        size = writer.add_file(LOGS + item.relative_to(project_root / "logs").as_posix(), item, growing=True)
+                    except FileNotFoundError:
+                        continue  # the oldest one, dropped by a rotation meanwhile
+                    log_summary = {"files": log_summary["files"] + 1, "bytes": log_summary["bytes"] + size}
+            archives[path.name] = {"kind": "logs"}
         for name, record in archives.items():
             record["size"] = (work / name).stat().st_size
             record["sha256"] = _sha256(work / name)
@@ -499,6 +528,7 @@ def create(
             "archives": archives,
             "database": {"included": "db" in scopes, "name": database_name},
             "files": summaries,
+            "logs": log_summary,
             "warnings": warnings,
         }
         permissions.write_private_file(work / MANIFEST, json.dumps(manifest, indent=2))
@@ -645,6 +675,7 @@ _ALLOWED = {
     "db": lambda name: name == DATABASE,
     "files": lambda name: name.startswith(FILES) and name.count("/") >= 2,
     "settings": lambda name: name in (STORE, TOML, LOCK) or name.startswith(CONFIG),
+    "logs": lambda name: name.startswith(LOGS) and name != LOGS,
 }
 
 
@@ -765,6 +796,17 @@ def extract_files(
             _write_member(tar, member, target, permissions.SHARED_FILE_MODE)
             result.written += 1
     return result
+
+
+def extract_logs(path: Path, master_key: str | None, dest_dir: Path) -> int:
+    """Write the log files under `dest_dir` and return how many. Names were checked by scan()."""
+    written = 0
+    with _reading(path, master_key) as tar:
+        for member in tar:
+            if member.name.startswith(LOGS):
+                _write_member(tar, member, dest_dir / member.name[len(LOGS) :], permissions.SHARED_FILE_MODE)
+                written += 1
+    return written
 
 
 @dataclass

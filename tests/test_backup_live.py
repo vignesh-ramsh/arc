@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from arc import nightly
 from arc.settings import SettingsManager
 from arc.testing import live_project
 
@@ -185,3 +186,28 @@ def test_a_backup_made_while_the_system_is_in_use(tmp_path):
         assert orders == notes and 20 <= uploads <= orders < last[0], (orders, notes, uploads, last)
         known = {key for (key,) in project.sql("SELECT storage_key FROM filerfile WHERE status IN ('clean', 'skipped')")}
         assert len(known) >= 20 and known <= set(files(project)), sorted(known - set(files(project)))[:5]
+
+
+TRIALS = "SELECT count(*) FROM pg_database WHERE datname LIKE 'arc\\_restore\\_check\\_%'"
+
+
+def test_the_nightly_backup_is_restored_on_trial(tmp_path):
+    """While the system is in use, too: the rows counted are those of the dump's own moment."""
+    stop = tmp_path / "stop"
+    with live_project(tmp_path / "night", PLUGINS) as project:
+        settle(project)
+        nightly.ensure_passphrase(project.root)
+        busy = subprocess.Popen(
+            [sys.executable, str(LIVE / "backup_busy.py"), str(stop)], cwd=project.root, env=project.env, stdout=subprocess.DEVNULL
+        )
+        try:
+            end = time.monotonic() + 20
+            while project.sql("SELECT count(*) FROM trialorder")[0][0] < 20 and time.monotonic() < end:
+                time.sleep(0.05)
+            project.arc("backup", "nightly")
+        finally:
+            stop.touch()
+            assert busy.wait(20) == 0
+        said = "".join(path.read_text() for path in (project.root / "logs").glob("system*.jsonl"))
+        assert "restored on trial: " in said, said[-2000:]
+        assert project.sql(TRIALS) == [(0,)]

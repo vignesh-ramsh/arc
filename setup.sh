@@ -7,22 +7,20 @@
 #   2. uv
 #   3. The `arc` CLI, built from the kernel repo
 #
-# LINUX (a fresh server): run as root. Everything is installed system-wide
-# (/opt/arc, symlinks in /usr/local/bin, ARC_KERNEL_REPO in /etc/profile.d),
-# so ANY user who logs into the server can run `arc init myproject`
-# immediately — no per-user setup, no shell profile edits.
+# LINUX and macOS, for yourself: run as YOUR USER, without sudo. Everything
+# goes under your home folder (~/.local/share/arc, symlinks in ~/.local/bin,
+# ARC_KERNEL_REPO and PATH in your shell profile). Needs git, which only an
+# administrator can install (macOS: `xcode-select --install`).
+#
+#   ARC_KERNEL_REPO=git@github.com:you/kernel.git ./setup.sh
+#
+# LINUX, for every user of a server: run as root. Everything is installed
+# system-wide (/opt/arc, symlinks in /usr/local/bin, ARC_KERNEL_REPO in
+# /etc/profile.d), so ANY user who logs into the server can run
+# `arc init myproject` immediately. This also installs git and cron if missing.
 #
 #   sudo ARC_KERNEL_REPO=git@github.com:you/kernel.git ./setup.sh
 #   sudo ARC_KERNEL_REPO=/some/local/path ./setup.sh
-#
-# macOS (a personal Mac): run as YOUR USER, without sudo. There is no
-# shared-server story on a Mac, and /usr/local/bin and /etc/profile.d are not
-# where a Mac user's tools live, so everything goes under your home folder
-# instead (~/.local/share/arc, symlinks in ~/.local/bin, ARC_KERNEL_REPO and
-# PATH in your shell profile). Needs git (`xcode-select --install`, or
-# `brew install git`).
-#
-#   ARC_KERNEL_REPO=git@github.com:you/kernel.git ./setup.sh
 #
 # Safe to re-run on both: pulls latest instead of re-cloning, re-installs
 # editable in place, overwrites symlinks idempotently, never duplicates the
@@ -39,7 +37,9 @@ esac
 
 ARC_KERNEL_REPO="${ARC_KERNEL_REPO:-}"
 ARC_KERNEL_BRANCH="${ARC_KERNEL_BRANCH:-main}"
-if [ "$OS" = "Darwin" ]; then
+# Whom to install for: yourself (no root), or on Linux as root everybody.
+if [ "$OS" = Linux ] && [ "$(id -u)" -eq 0 ]; then EVERYBODY=yes; else EVERYBODY=no; fi
+if [ "$EVERYBODY" = no ]; then
   # per-user: nothing here needs root, and /opt is not writable without it
   ARC_INSTALL_DIR="${ARC_INSTALL_DIR:-$HOME/.local/share/arc}"
   LINK_DIR="${ARC_LINK_DIR:-$HOME/.local/bin}"
@@ -86,20 +86,11 @@ safe_symlink() {
 # ---------------------------------------------------------------------------
 # Pre-flight
 # ---------------------------------------------------------------------------
-if [ "$OS" = "Darwin" ]; then
-  if [ "$(id -u)" -eq 0 ]; then
-    die "Run this as your normal user, not root: on macOS it installs under your home folder (a root install would leave root-owned files in it).\n  Usage: ARC_KERNEL_REPO=<git-url-or-path> $0"
-  fi
-  if [ -z "$ARC_KERNEL_REPO" ]; then
-    die "ARC_KERNEL_REPO is not set.\n  Usage: ARC_KERNEL_REPO=<git-url-or-path> $0"
-  fi
-else
-  if [ "$(id -u)" -ne 0 ]; then
-    die "Run as root: sudo ARC_KERNEL_REPO=<url> $0"
-  fi
-  if [ -z "$ARC_KERNEL_REPO" ]; then
-    die "ARC_KERNEL_REPO is not set.\n  Usage: sudo ARC_KERNEL_REPO=<git-url-or-path> $0"
-  fi
+if [ "$OS" = "Darwin" ] && [ "$(id -u)" -eq 0 ]; then
+  die "Run this as your normal user, not root: on macOS it installs under your home folder (a root install would leave root-owned files in it).\n  Usage: ARC_KERNEL_REPO=<git-url-or-path> $0"
+fi
+if [ -z "$ARC_KERNEL_REPO" ]; then
+  die "ARC_KERNEL_REPO is not set.\n  Usage: ARC_KERNEL_REPO=<git-url-or-path> $0\n  (Linux, for every user of the server: sudo ARC_KERNEL_REPO=<git-url-or-path> $0)"
 fi
 
 log "Target: $ARC_KERNEL_REPO (branch: $ARC_KERNEL_BRANCH)"
@@ -134,6 +125,8 @@ fi
 if ! command -v git >/dev/null 2>&1; then
   if [ "$OS" = "Darwin" ]; then
     die "git not found. Install the Xcode command line tools (run: xcode-select --install) or 'brew install git', then re-run."
+  elif [ "$EVERYBODY" = no ]; then
+    die "git not found. Ask an administrator to install it (Ubuntu and Debian: sudo apt-get install git), then re-run."
   elif command -v apt-get >/dev/null 2>&1; then
     log "Installing git via apt..."
     apt-get update -qq && apt-get install -y -qq git
@@ -141,11 +134,22 @@ if ! command -v git >/dev/null 2>&1; then
     die "git not found and apt-get isn't available. Install git manually first."
   fi
 fi
+
+# cron runs the nightly backup that `arc init` sets up; a small server image may come without it. Everything else works
+# without cron, so its absence is a warning and not a stop.
+if [ "$OS" = Linux ] && ! command -v crontab >/dev/null 2>&1; then
+  if [ "$EVERYBODY" = yes ] && command -v apt-get >/dev/null 2>&1; then
+    log "Installing cron via apt (for the nightly backup)..."
+    { apt-get update -qq && apt-get install -y -qq cron; } || warn "Could not install cron: 'arc init' cannot set up the nightly backup."
+  else
+    warn "cron not found. Without it 'arc init' cannot set up the nightly backup. An administrator can install it (Ubuntu and Debian: sudo apt-get install cron)."
+  fi
+fi
 log "git: $(git --version)"
 
 # ---------------------------------------------------------------------------
-# uv — installed once, then symlinked into $LINK_DIR (Linux: /usr/local/bin so
-# every user, not just root, can reach it; macOS: ~/.local/bin, uv's own home).
+# uv — installed once, then symlinked into $LINK_DIR (for everybody:
+# /usr/local/bin; for yourself: ~/.local/bin, uv's own home).
 # ---------------------------------------------------------------------------
 if ! command -v uv >/dev/null 2>&1; then
   log "Installing uv..."
@@ -200,7 +204,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # arc CLI — one shared venv at a fixed path, editable install, symlinked
-# into /usr/local/bin so it's reachable exactly like any other system tool.
+# into $LINK_DIR so it's reachable exactly like any other system tool.
 # ---------------------------------------------------------------------------
 VENV_DIR="$ARC_INSTALL_DIR/venv"
 if [ ! -d "$VENV_DIR" ]; then
@@ -213,10 +217,10 @@ uv pip install --python "$VENV_DIR/bin/python" --editable "$KERNEL_DIR"
 
 safe_symlink "$VENV_DIR/bin/arc" "$LINK_DIR/arc"
 
-# Linux: every user needs read+execute on this tree to actually run the venv's
-# python and load the editable-installed source files. (macOS: it is your own
-# home folder; nothing to open up.)
-if [ "$OS" = "Linux" ]; then
+# For everybody: every user needs read+execute on this tree to actually run the
+# venv's python and load the editable-installed source files. (For yourself: it
+# is your own home folder; nothing to open up.)
+if [ "$EVERYBODY" = yes ]; then
   chmod -R a+rX "$ARC_INSTALL_DIR"
 fi
 
@@ -234,7 +238,7 @@ if ! "$LINK_DIR/arc" --help >/dev/null 2>&1; then
   command -v findmnt >/dev/null 2>&1 && findmnt -T "$ARC_INSTALL_DIR" >&2
   command -v aa-status >/dev/null 2>&1 && { echo "AppArmor status:" >&2; aa-status >&2 2>&1; }
   echo "-------------------" >&2
-  die "arc was installed but failed to execute even as root — this is NOT a \
+  die "arc was installed but failed to execute — this is NOT a \
 plain ownership/chmod issue (those were already applied above). Most likely \
 causes: (1) noexec on the filesystem hosting $ARC_INSTALL_DIR — check the \
 findmnt output above for 'noexec' and re-run with a different \
@@ -245,19 +249,22 @@ fi
 log "arc verified working (executed successfully), symlinked to $LINK_DIR/arc"
 
 # ---------------------------------------------------------------------------
-# ARC_KERNEL_REPO, system-wide — so no user ever needs --kernel-repo by hand
+# ARC_KERNEL_REPO and PATH — so nobody ever needs --kernel-repo by hand
 # ---------------------------------------------------------------------------
-if [ "$OS" = "Darwin" ]; then
-  # No /etc/profile.d on a Mac: put a clearly-marked block in the user's own shell profile, once.
-  case "$(basename "${SHELL:-/bin/zsh}")" in
-    bash) PROFILE="$HOME/.bash_profile" ;;
-    *)    PROFILE="$HOME/.zshrc" ;;
+if [ "$EVERYBODY" = no ]; then
+  # A clearly-marked block in the user's own shell profile, once. bash reads another file for a new
+  # terminal on a Mac (a login shell) than on Linux.
+  if [ "$OS" = Darwin ]; then DEFAULT_SHELL=/bin/zsh BASH_PROFILE="$HOME/.bash_profile"
+  else DEFAULT_SHELL=/bin/bash BASH_PROFILE="$HOME/.bashrc"; fi
+  case "$(basename "${SHELL:-$DEFAULT_SHELL}")" in
+    zsh) PROFILE="$HOME/.zshrc" ;;
+    *)   PROFILE="$BASH_PROFILE" ;;
   esac
   BEGIN="# >>> arc setup >>>"; END="# <<< arc setup <<<"
   touch "$PROFILE"
   if grep -qF "$BEGIN" "$PROFILE"; then
     # drop our own previous block, leave everything else in the file alone
-    python3 - "$PROFILE" "$BEGIN" "$END" <<'PYBLOCK'
+    "$VENV_DIR/bin/python" - "$PROFILE" "$BEGIN" "$END" <<'PYBLOCK'
 import pathlib
 import sys
 
@@ -294,13 +301,13 @@ echo "  Shared venv   : $VENV_DIR"
 echo "  arc binary    : $LINK_DIR/arc -> $VENV_DIR/bin/arc"
 echo "  uv binary     : $LINK_DIR/uv"
 if [ -d "$UV_PYTHON_INSTALL_DIR" ] && [ -n "$(ls -A "$UV_PYTHON_INSTALL_DIR" 2>/dev/null)" ]; then
-  if [ "$OS" = "Linux" ]; then
+  if [ "$EVERYBODY" = yes ]; then
     echo "  Managed Python: $UV_PYTHON_INSTALL_DIR (world-readable, not under /root)"
   else
     echo "  Managed Python: $UV_PYTHON_INSTALL_DIR"
   fi
 fi
-if [ "$OS" = "Darwin" ]; then
+if [ "$EVERYBODY" = no ]; then
   echo "  ARC_KERNEL_REPO and PATH set for your user in $ENV_WHERE"
   echo
   warn "Open a NEW terminal (or 'source $ENV_WHERE') for ARC_KERNEL_REPO and PATH to take effect."

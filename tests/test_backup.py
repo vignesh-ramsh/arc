@@ -107,12 +107,13 @@ def plain_archive(path: Path, members: dict[str, bytes], *, kind: str = "db", **
 
 
 class TestCreate:
-    def test_a_timestamped_folder_holds_three_archives_the_key_and_a_manifest(self, folder):
+    def test_a_timestamped_folder_holds_four_archives_the_key_and_a_manifest(self, folder):
         assert folder.name == STAMP
         assert sorted(p.name for p in folder.iterdir()) == [
             f"db-{STAMP}.tar.zst.enc",
             f"files-{STAMP}.tar.zst.enc",
             "key.enc",
+            f"logs-{STAMP}.tar.zst.enc",
             "manifest.json",
             f"settings-{STAMP}.tar.zst.enc",
         ]
@@ -123,7 +124,7 @@ class TestCreate:
         assert manifest["key_check"] == backup.key_check(mkey(source))
         assert manifest["database"] == {"included": True, "name": "shopdb"}
         assert manifest["files"] == [{"label": "filer", "relative": "files", "files": 2, "bytes": 14}]
-        assert set(manifest["archives"]) == {f"db-{STAMP}.tar.zst.enc", f"files-{STAMP}.tar.zst.enc", f"settings-{STAMP}.tar.zst.enc"}
+        assert set(manifest["archives"]) == {f"{kind}-{STAMP}.tar.zst.enc" for kind in backup.SCOPES}
         assert mkey(source) not in (folder / "manifest.json").read_text()
 
     def test_everything_is_private_to_the_owner(self, folder):
@@ -142,11 +143,38 @@ class TestCreate:
     def test_no_encrypt_writes_plain_zstd_and_still_writes_the_key(self, source, tmp_path):
         plain, manifest = make_backup(source, tmp_path / "plain", encrypt=False)
         names = sorted(p.name for p in plain.iterdir())
-        assert names == [f"db-{STAMP}.tar.zst", f"files-{STAMP}.tar.zst", "key.enc", "manifest.json", f"settings-{STAMP}.tar.zst"]
+        assert names == [f"db-{STAMP}.tar.zst", f"files-{STAMP}.tar.zst", "key.enc", f"logs-{STAMP}.tar.zst", "manifest.json", f"settings-{STAMP}.tar.zst"]
         assert manifest["encrypted"] is False
         info = backup.inspect(plain / f"db-{STAMP}.tar.zst")
         assert not info.encrypted and info.key_check == backup.key_check(mkey(source))
         assert backup.open_key((plain / "key.enc").read_bytes(), PASSPHRASE) == mkey(source)
+
+    def test_logs_that_grow_and_rotate_meanwhile(self, source, tmp_path, monkeypatch):
+        logs = source / "logs"
+        logs.mkdir(exist_ok=True)
+        for age, name in enumerate(["gateway.jsonl", "gateway.jsonl.1", "gateway.jsonl.2"]):
+            (logs / name).write_text(f"{name}\n")
+            os.utime(logs / name, (1000 - age, 1000 - age))
+        (logs / ".gitkeep").touch()
+        (logs / "link").symlink_to(source / ".arc" / "arc.mkey")
+        real, seen = backup._Writer.add_file, []
+
+        def add_file(self, name, path, **options):
+            size = real(self, name, path, **options)
+            if options.get("growing") and not seen:
+                seen.append(name)
+                (logs / "gateway.jsonl.2").unlink()
+                (logs / "gateway.jsonl.1").rename(logs / "gateway.jsonl.2")
+                (logs / "gateway.jsonl").rename(logs / "gateway.jsonl.1")
+            return size
+
+        monkeypatch.setattr(backup._Writer, "add_file", add_file)
+        folder, manifest = make_backup(source, tmp_path / "out", scopes=["logs"])
+        assert manifest["warnings"] == [] and manifest["logs"]["files"] == 3
+        restored = tmp_path / "restored"
+        assert backup.extract_logs(folder / f"logs-{STAMP}.tar.zst.enc", mkey(source), restored) == 3
+        texts = [path.read_text() for path in sorted(restored.iterdir())]
+        assert {"gateway.jsonl\n", "gateway.jsonl.1\n"} <= set(texts)  # twice is fine, lost is not
 
     def test_one_scope_makes_one_archive(self, source, tmp_path):
         only, manifest = make_backup(source, tmp_path / "one", scopes=["settings"])

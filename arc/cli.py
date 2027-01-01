@@ -4,7 +4,9 @@ arc.cli
 The `arc` command. Subcommands implemented here:
 
     arc init [project_name] [--env dev|staging|prod] [--master-key-file PATH|-]
-    arc backup [--db] [--files] [--settings] [--out DIR] [--no-encrypt] [--keep N]
+    arc backup [--db] [--files] [--settings] [--logs] [--out DIR] [--no-encrypt] [--keep N]
+    arc backup schedule [--at HH:MM] [--keep N] | --off
+    arc backup nightly
     arc restore [DB_FILE] [--files FILE] [--settings FILE] [--secrets] [--exclude KEY] [--force] [--check]
     arc master-key rotate [--key-file PATH|-] [--old-key-file PATH] [--yes]
     arc build [-p/--plugin NAME] [--no-lock] [--fe-cmd "npm run build"] [--no-fe]
@@ -51,9 +53,9 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import deploy, permissions, registry, sizing, store, update as update_module
+from . import deploy, nightly, permissions, registry, sizing, store, update as update_module
 from .backup import add_lines
-from .backupcmd import backup_command as _backup_command, restore_command as _restore_command
+from .backupcmd import backup_app as _backup_app, restore_command as _restore_command
 from .deploy_settings import GATEWAY_WORKERS_KEY, LINEUP_QUEUES_KEY, LINEUP_WORKERS_KEY, RESTART_COMMAND_KEY
 from .doctor import doctor as _doctor_command
 from .eventscmd import events as _events_command
@@ -85,7 +87,7 @@ disable_app = typer.Typer(help="Turn off something arc deploy turned on.", no_ar
 logs_app = typer.Typer(help="The log collector: the one writer of logs/*.jsonl.", no_args_is_help=True)
 app.add_typer(settings_app, name="settings")
 app.add_typer(logs_app, name="logs")
-app.command(name="backup")(_backup_command)
+app.add_typer(_backup_app, name="backup")
 app.command(name="restore")(_restore_command)
 app.add_typer(_master_key_app, name="master-key")
 app.add_typer(plugin_app, name="plugin")
@@ -191,7 +193,8 @@ def init(
 ) -> None:
     """
     Scaffold a new ARC instance: arc/ (kernel, git-cloned), plugins/, .arc/,
-    logs/, backups/ — and wire it all up as a single uv workspace.
+    logs/, backups/ — and wire it all up as a single uv workspace. The project is
+    backed up every night at 00:01, by this machine's cron (`arc backup schedule`).
     """
     root = Path(project_name).resolve() if project_name else Path.cwd()
     root.mkdir(parents=True, exist_ok=True)
@@ -376,6 +379,8 @@ def init(
         console.print(f"[green]Wrote workspace {pyproject}[/green]")
 
     run(["uv", "sync", "--all-packages"], cwd=root)
+
+    nightly.set_up(root)
 
     console.print(f"\n[bold green]ARC instance scaffolded at: {root}[/bold green]")
     console.print(
@@ -1149,7 +1154,7 @@ def clear_cache() -> None:
 #             setting's VALUE, never in kernel code.
 # --------------------------------------------------------------------------- #
 POOL_MAX_SIZE_KEY = "pgdb_pool_max_size"
-# What `arc deploy prod` writes into the nginx site (declared, with descriptions, in arc.deploy_settings): who may
+# What `arc deploy site` writes into the nginx site (declared, with descriptions, in arc.deploy_settings): who may
 # read /metrics besides this machine; the per-address limit on /login (rate, burst, networks exempt); how long nginx
 # waits for the app on an ordinary request (WebSockets keep their own, longer one) and on a streaming upload.
 from .deploy_settings import (  # noqa: E402
@@ -1166,7 +1171,7 @@ PGDB_PLAN_KEY = "pgdb_connection_plan"
 PGDB_PLAN_ENV = "ARC_CONNECTION_PLAN"
 PROCESS_ROLE_ENV = "ARC_PROCESS_ROLE"
 # Owned by gateway (plugins/gateway), restated here by string same as the
-# four keys above — `arc deploy prod` needs to flip these once nginx is
+# four keys above — `arc deploy site` needs to flip these once nginx is
 # doing the TLS termination in front of it, but core CLI code doesn't
 # import a plugin module just to reference its setting name.
 GATEWAY_TRUSTED_PROXIES_KEY = "gateway_trusted_proxies"
@@ -2018,29 +2023,58 @@ def deploy_dev(
     gateway, one worker per queue, scheduler), grouped under <name>.target (macOS: by name), and
     set `restart_command` so `arc restart` works. Sized small: 2 web workers, 1 worker per
     queue, 1 scheduler.
-    No root needed. Safe to re-run: it refreshes the units every time, and without
+    No root needed, and none accepted. Safe to re-run: it refreshes the units every time, and without
     --enable never changes what is enabled or running. An older single `arc run` unit for
     this project is stopped and disabled when you pass --enable.
 
     This is the app process only — internal host:port, no public traffic.
     For that, use `arc deploy prod`."""
-    root = find_project_root()
+    _deploy_services(
+        find_project_root(), host, port, name, mode="dev", enable=enable, sandbox=sandbox, reload=reload
+    )
+
+
+def _deploy_services(
+    root: Path, host: str, port: int, name: str | None, *, mode: str, enable: bool, sandbox: bool, reload: bool = False
+) -> None:
+    """`arc deploy dev` and `arc deploy prod`: the user's own services, for this machine's service manager."""
+    import getpass
+
+    if os.geteuid() == 0:
+        err_console.print(
+            "Run this as the user who owns the project, without sudo: the services are that user's own, and "
+            "nothing here needs root. (Only `sudo arc deploy site`, the public nginx part, does.)"
+        )
+        raise typer.Exit(code=1)
     scope = deploy.dev_scope()
     launchd = scope.kind == "launchd"
-    if launchd:
-        if shutil.which("launchctl") is None:
-            err_console.print("`launchctl` was not found on PATH — this macOS install looks incomplete.")
-            raise typer.Exit(code=1)
-    elif shutil.which("systemctl") is None:
-        err_console.print(
-            "`systemctl` was not found on PATH — this machine doesn't appear to use systemd."
-        )
+    if shutil.which(scope.ctl[0]) is None:
+        err_console.print(f"`{scope.ctl[0]}` was not found on PATH — this machine has no service manager Arc can use.")
         raise typer.Exit(code=1)
     arc_bin = _find_arc_bin()
     if not arc_bin:
         err_console.print("Could not locate the `arc` executable.")
         raise typer.Exit(code=1)
-    base_for_cmd = deploy.base_name(root, name=name)
+    if enable and (old := deploy.system_services(root)):
+        # Both would want the same port, and run every scheduled job twice.
+        err_console.print(
+            f"This project already runs as system services in {old[0].scope.unit_dir}, which belong to root. "
+            f"Remove those first (the site is down until you run this command again):\n"
+            f"  sudo {shlex.quote(arc_bin)} disable services",
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=1)
+    base = deploy.base_name(root, name=name)
+    if enable and not launchd:  # first: it also starts the user's service manager where there is no login session
+        try:
+            deploy.enable_linger(getpass.getuser())
+        except deploy.DeployError as exc:
+            console.print(
+                f"[yellow]warning:[/yellow] {exc} The services stop when you log out and do not start at boot, "
+                f"until an administrator runs this once: `sudo loginctl enable-linger {getpass.getuser()}`."
+            )
+        else:
+            console.print("[dim]Lingering enabled: the services go on after logout and start at boot.[/dim]")
 
     target = _install_units(
         root,
@@ -2049,9 +2083,9 @@ def deploy_dev(
         port,
         name,
         scope=scope,
-        mode="dev",
+        mode=mode,
         enable=enable,
-        restart_command=deploy.restart_command(scope, base=base_for_cmd, arc_bin=arc_bin),
+        restart_command=deploy.restart_command(scope, base=base, arc_bin=arc_bin),
         sandbox=sandbox and not launchd,
         reload=reload,
     )
@@ -2060,7 +2094,7 @@ def deploy_dev(
             console.print("[dim]Not sandboxed: launchd has no equivalent of the systemd sandbox.[/dim]")
         if enable:
             console.print(
-                f"[bold green]{base_for_cmd} is enabled and running[/bold green] — every process is a "
+                f"[bold green]{base} is enabled and running[/bold green] — every process is a "
                 f"LaunchAgent in {scope.unit_dir}: launchd restarts the one that dies and starts them all "
                 f"again at every login. Status: `arc status`. Restart: `arc restart`."
             )
@@ -2070,32 +2104,41 @@ def deploy_dev(
             )
         else:
             console.print(
-                f"[yellow]{base_for_cmd} is installed but NOT enabled[/yellow] (launchd will not load it "
+                f"[yellow]{base} is installed but NOT enabled[/yellow] (launchd will not load it "
                 f"at login). Pass --enable to start it now and at every login."
             )
         return
-    if enable:
-        import getpass
-
-        try:
-            deploy.enable_linger(getpass.getuser())
-        except deploy.DeployError as exc:
-            console.print(
-                f"[yellow]warning:[/yellow] {exc} — the services may stop when you log out; "
-                f"enable lingering yourself with `loginctl enable-linger $USER`."
-            )
-        else:
-            console.print("[dim]Lingering enabled — this survives logout too, not just reboot.[/dim]")
-        console.print(
-            f"[bold green]{target} is enabled and running[/bold green] — every process is "
-            f"supervised on its own and starts again on boot/login."
-        )
-    else:
+    if not enable:
         console.print(
             f"[yellow]{target} is installed but NOT enabled.[/yellow] Start it with "
             f"`systemctl --user start {target}`, or pass --enable for the always-on posture. "
-            f"Status of one process: `systemctl --user status {deploy.base_name(root, name=name)}-gateway`."
+            f"Status of one process: `systemctl --user status {base}-gateway`."
         )
+        return
+    down = _not_running(root, base)
+    if down:
+        err_console.print(
+            f"{len(down)} service(s) did not start: {', '.join(down)}. See why: "
+            f"`journalctl --user -u {down[0]} -n 30`. If it says NAMESPACE or USER, this server does not allow the "
+            f"sandbox to a normal user: run this again with --no-sandbox."
+        )
+        raise typer.Exit(code=1)
+    console.print(
+        f"[bold green]{target} is enabled and running[/bold green] — every process is "
+        f"supervised on its own and starts again on boot. Restart: `arc restart`."
+    )
+
+
+def _not_running(root: Path, base: str, *, wait: float = 2.0) -> list[str]:
+    """The services of `base` that are not up a moment after they were started. systemctl itself does not tell: it
+    reports a group as started whatever becomes of its members."""
+    from . import status
+
+    time.sleep(wait)
+    found = [d for d in deploy.read_deployments(root, [deploy.dev_scope()]) if d.base == base]
+    names = [unit.name for d in found for unit in d.units]
+    states = (status.read_unit_states(found[0].scope, names) or {}) if found else {}
+    return sorted(name for name, state in states.items() if state.active_state != "active")
 
 
 @deploy_app.command(name="restart")
@@ -2125,6 +2168,35 @@ def deploy_restart(
 
 @deploy_app.command(name="prod")
 def deploy_prod(
+    port: int = typer.Option(8001, "-p", "--port", help="The port on 127.0.0.1 the app listens on, behind nginx or a tunnel."),
+    name: str = typer.Option(None, "--name", help="Service name prefix (default: arc-<project-directory-name>)."),
+    sandbox: bool = typer.Option(
+        True,
+        "--sandbox/--no-sandbox",
+        help="Linux: confine each process with systemd (read-only file system except the project folder, own /tmp, "
+        "no privilege gain, restricted system calls and sockets). Default ON; --no-sandbox is the way out if "
+        "something legitimate is blocked.",
+    ),
+) -> None:
+    """Run the project always, as YOUR OWN services: no root, and none for `arc restart` or `arc status` either.
+    One service per process (log writer, gateway, one or more workers per queue, scheduler), sized from THIS machine's
+    CPU and memory, started now and at every boot (macOS: at every login).
+    Safe to re-run, which is also how a changed worker count takes effect: `arc settings set gateway_workers N`,
+    `lineup_workers_per_queue N`, `lineup_workers_<queue> N`.
+
+    The app then answers on 127.0.0.1 only. To put it on the internet, an administrator runs `sudo arc deploy site`
+    once (nginx and HTTPS), or you point a tunnel or load balancer at the port."""
+    root = find_project_root()
+    _deploy_services(root, "127.0.0.1", port, name, mode="prod", enable=True, sandbox=sandbox)
+    if sys.platform != "darwin":
+        console.print(
+            f"[dim]To serve it to the internet with nginx, an administrator runs this once: `sudo {_find_arc_bin()} "
+            f"deploy site --domain <name> --port {port}`.[/dim]"
+        )
+
+
+@deploy_app.command(name="site")
+def deploy_site(
     domain: str = typer.Option(..., "--domain", help="Public domain this site will be served at."),
     ssl: bool = typer.Option(
         True,
@@ -2135,8 +2207,7 @@ def deploy_prod(
     port: int = typer.Option(
         8001,
         "--port",
-        help="The internal port the app's gateway listens on — nginx proxies to "
-        "127.0.0.1:<port>, and the units this installs run the gateway on it.",
+        help="The internal port the app listens on: the --port of `arc deploy prod`.",
     ),
     email: str = typer.Option(
         None,
@@ -2147,37 +2218,22 @@ def deploy_prod(
     name: str = typer.Option(
         None,
         "--name",
-        help="nginx site name (default: arc-<project-directory-name>, same convention as "
-        "`arc deploy dev`'s unit name).",
+        help="nginx site name (default: arc-<project-directory-name>).",
     ),
     yes: bool = typer.Option(
         False, "--yes", "-y", help="Never prompt — fail instead wherever this would otherwise ask."
     ),
-    sandbox: bool = typer.Option(
-        True,
-        "--sandbox/--no-sandbox",
-        help="Confine each process with systemd (read-only file system except the project folder, own /tmp, "
-        "no privilege gain, no devices or kernel access, restricted system calls and sockets). Default ON; "
-        "--no-sandbox is the way out if something legitimate is blocked.",
-    ),
 ) -> None:
-    """Go live: put nginx (+ certbot for --ssl) in front of the app on the standard public
-    port for the mode you chose, and run the app itself as systemd units — the same one
-    unit per process as `arc deploy dev` (log writer, gateway, one worker per queue,
-    scheduler), but installed system-wide under /etc/systemd/system, run as the project's
-    owner (never root), started on boot, and sized from THIS machine's CPU and memory.
-    Needs root (writes to /etc/systemd/system and /etc/nginx/, calls apt/certbot) —
-    re-run with sudo if this refuses to proceed. Only ever touches THIS project's own
-    units and nginx site file; every other site nginx is already serving is left alone.
-    Safe to re-run: refreshes both in place. Worker counts: `arc settings set
-    gateway_workers N`, `lineup_workers_per_queue N`, `lineup_workers_<queue> N`, then
-    re-run this."""
+    """Put nginx (+ certbot for --ssl) in front of the app on the standard public port for the mode you chose.
+    Needs root, because nginx and the public ports belong to the whole machine; it is the only part of a deployment
+    that does. Run it once, and again after changing an `nginx_...` setting, `deploy_metrics_allow` or a route's
+    size limit. The app itself is yours: `arc deploy prod`.
+    Only ever touches THIS project's own nginx site file; every other site nginx is already serving is left alone."""
     root = find_project_root()
     if sys.platform == "darwin":
         err_console.print(
-            "`arc deploy prod` is Linux only: it installs system-wide systemd units and uses apt, nginx and "
-            "certbot. On a Mac use `arc deploy dev --enable` (LaunchAgents that start at login), or run "
-            "production on a Linux server."
+            "`arc deploy site` is Linux only: it uses apt, nginx and certbot. On a Mac, point a tunnel or your own "
+            "web server at the port of `arc deploy prod`."
         )
         raise typer.Exit(code=1)
     try:
@@ -2325,40 +2381,61 @@ def deploy_prod(
         + " so gateway trusts nginx's forwarded headers."
     )
 
-    # Last, so the app starts with the final settings above (no extra restart needed).
-    user, group = deploy.project_owner(root)
-    base = deploy.base_name(root, name=name)
-    target = _install_units(
-        root,
-        arc_bin,
-        "127.0.0.1",
-        port,
-        name,
-        scope=deploy.system_scope(user, group),
-        mode="prod",
-        enable=True,
-        # The project's owner runs `arc restart`, not root: the units are root-owned.
-        restart_command=f"sudo systemctl restart {base}.target",
-        sandbox=sandbox,
-    )
+    console.print("Now restart the app as its own user, so that it uses these settings: `arc restart`.")
+
+
+@disable_app.command(name="services")
+def disable_services(
+    name: str = typer.Option(None, "--name", help="Service name prefix, if you chose one when deploying."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Do not ask."),
+) -> None:
+    """Stop this project's services and remove them, so they no longer start by themselves. Your own need no root.
+    System services, which an earlier `arc deploy prod` made, belong to root: for those, run it with sudo.
+    Data, settings and the nginx site stay."""
+    root = find_project_root()
+    system = deploy.system_services(root)
+    if os.geteuid() == 0:
+        found = system
+    else:
+        found = deploy.read_deployments(root, [deploy.dev_scope()])
+        if system:
+            console.print(
+                f"There are system services in {system[0].scope.unit_dir}, which only root can remove: "
+                f"`sudo {_find_arc_bin()} disable services`.",
+                soft_wrap=True,
+            )
+    found = [d for d in found if name is None or d.base == name]
+    if not found:
+        console.print("[dim]No services of this project to remove.[/dim]")
+        return
+    names = [unit.name for d in found for unit in d.units]
+    console.print(f"In {found[0].scope.unit_dir}: {', '.join(names)}")
+    if not yes and not typer.confirm("Stop and remove them? The app is down until you deploy it again", default=False):
+        raise typer.Exit(code=1)
+    try:
+        for deployment in found:
+            deploy.remove_services(deployment)
+    except (deploy.DeployError, OSError) as exc:
+        err_console.print(str(exc))
+        raise typer.Exit(code=1)
     console.print(
-        f"[bold green]{target} is enabled and running[/bold green] as {user} — every process is "
-        f"supervised on its own and starts again on boot. `arc restart` runs `sudo systemctl "
-        f"restart {target}`, so {user} needs passwordless sudo for exactly that command."
+        f"[bold green]Removed {len(names)} service(s).[/bold green] To run the project as your own services, "
+        f"without sudo: `arc deploy prod`."
     )
 
 
-@disable_app.command(name="prod")
-def disable_prod(
-    name: str = typer.Option(None, "--name", help="nginx site name, if you overrode it at `arc deploy prod --name ...`."),
+@disable_app.command(name="prod", hidden=True)  # what it was called when `deploy prod` wrote the nginx site
+@disable_app.command(name="site")
+def disable_site(
+    name: str = typer.Option(None, "--name", help="nginx site name, if you overrode it at `arc deploy site --name ...`."),
 ) -> None:
     """Removes this project's own nginx site config and reloads nginx —
-    exactly like `arc deploy prod` never ran, for this project's site
+    exactly like `arc deploy site` never ran, for this project's site
     only. Every other site nginx is serving is untouched. Needs root.
-    The underlying `arc run` app (from `arc deploy dev`) is left running
+    The app itself (`arc deploy prod`) is left running
     on its own internal port — this only takes down the public nginx
     layer in front of it. Leaves any SSL certificate on disk (a future
-    `arc deploy prod --ssl` re-run reuses it rather than requesting a new
+    `arc deploy site --ssl` re-run reuses it rather than requesting a new
     one)."""
     root = find_project_root()
     try:
@@ -2732,7 +2809,7 @@ def _run_restart_command(root: Path, *, required: bool = True) -> int:
         return 1
     console.print(f"[dim]$ {command}[/dim]")
     try:
-        result = subprocess.run(argv, cwd=root)
+        result = subprocess.run(argv, cwd=root, env=deploy.manager_env())
     except FileNotFoundError:
         err_console.print(f"restart command not found: {argv[0]!r} is not on PATH.")
         return 127

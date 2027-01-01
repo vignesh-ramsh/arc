@@ -1,4 +1,4 @@
-"""`arc deploy prod` keeps /metrics off the internet (arc/deploy.py `generate_nginx_conf`,
+"""`arc deploy site` keeps /metrics off the internet (arc/deploy.py `generate_nginx_conf`,
 `parse_metrics_allow`).
 
 gateway_metrics_token is empty by default and the generated nginx site proxies every path, so

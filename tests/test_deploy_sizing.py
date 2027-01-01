@@ -169,7 +169,7 @@ def _project_name(project) -> str:
 
 
 class TestCommands:
-    """`arc deploy dev` / `arc deploy prod` end to end, with systemd and nginx faked."""
+    """`arc deploy dev` / `prod` / `site` end to end, with systemd and nginx faked."""
 
     @pytest.fixture
     def env(self, project, monkeypatch):
@@ -185,7 +185,9 @@ class TestCommands:
         monkeypatch.setattr(deploy, "enable_linger", lambda user: calls.append(("linger", user)))
         # these tests are about systemd; the macOS flavour is in test_deploy_launchd.py
         monkeypatch.setattr(deploy, "dev_scope", deploy.user_scope)
-        monkeypatch.setattr(cli.sys, "platform", "linux")  # `deploy prod` refuses on macOS
+        monkeypatch.setattr(cli.sys, "platform", "linux")  # `deploy site` refuses on macOS
+        monkeypatch.setattr(deploy, "system_services", lambda root: [])
+        monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
         # booting the project to read the gateway's routes is covered in test_nginx_routes.py
         monkeypatch.setattr(deploy, "read_gateway_routes", lambda root, arc_bin, **kw: deploy.RoutePlan())
         return project, calls
@@ -207,43 +209,71 @@ class TestCommands:
     def test_dev_enable_also_turns_on_lingering(self, env):
         _, calls = env
         assert CliRunner().invoke(cli.app, ["deploy", "dev", "--enable"]).exit_code == 0
-        assert [c[0] for c in calls] == ["install", "linger"] and calls[0][1]["enable"] is True
+        assert [c[0] for c in calls] == ["linger", "install"] and calls[1][1]["enable"] is True
 
     def test_dev_prints_what_it_decided_so_nobody_has_to_guess(self, env):
         out = CliRunner().invoke(cli.app, ["deploy", "dev"]).output
         assert "2 web worker" in out and "queue mail" in out and "scheduler" in out
         assert "lineup_workers_per_queue" in out and "run this command again" in out
 
-    def test_prod_installs_system_units_last_as_the_project_owner_sized_from_the_machine(self, env, monkeypatch):
+    def test_prod_is_the_users_own_services_sized_from_the_machine(self, env, monkeypatch):
         project, calls = env
-        order: list[str] = []
         monkeypatch.setattr(sizing, "calculate_worker_count", lambda **_: 8)
-        monkeypatch.setattr(deploy, "require_root", lambda: None)
-        monkeypatch.setattr(deploy, "project_owner", lambda root: ("shopuser", "shopgroup"))
-        monkeypatch.setattr(deploy, "port_blocked_by_other", lambda p: False)
-        monkeypatch.setattr(deploy, "resolve_domain", lambda d: "1.2.3.4")
-        monkeypatch.setattr(deploy, "public_ip", lambda: "1.2.3.4")
-        monkeypatch.setattr(deploy, "domain_already_configured_elsewhere", lambda d, own_site: None)
-        monkeypatch.setattr(deploy, "ensure_nginx_and_certbot_installed", lambda need_certbot: None)
-        monkeypatch.setattr(deploy, "install_nginx_site", lambda site, text: order.append("nginx") or "/etc/nginx/x")
-        monkeypatch.setattr(deploy, "install_split", lambda **kw: order.append("units") or calls.append(("install", kw)) or [])
-
-        result = CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"])
-
+        monkeypatch.setattr(deploy, "require_root", lambda: pytest.fail("nothing here needs root"))
+        result = CliRunner().invoke(cli.app, ["deploy", "prod"])
         assert result.exit_code == 0, result.output
-        assert order == ["nginx", "units"]  # the app starts last, with the final settings
-        (_, kw), = calls
-        assert kw["scope"].name == "system" and kw["scope"].run_as == ("shopuser", "shopgroup")
-        assert kw["enable"] is True  # production is always-on
+        (linger, _), (_, kw) = calls
+        assert linger == "linger"  # so that they start at boot
+        assert kw["scope"].name == "user" and kw["scope"].run_as is None
+        assert kw["enable"] is True and kw["spec"].reload is False and kw["spec"].sandbox is True
         assert kw["spec"].gateway_workers == 8 and kw["spec"].queue_workers == {"default": 4, "mail": 4}
-        assert SettingsManager(project / ".arc").get("restart_command") == f"sudo systemctl restart arc-{project.name}.target"
-        assert SettingsManager(project / ".arc").get("gateway_trusted_proxies") == "127.0.0.1"
+        restart = SettingsManager(project / ".arc").get("restart_command")
+        assert restart == f"systemctl --user restart arc-{project.name}.target"  # no sudo
+        assert "sudo /x/arc deploy site" in " ".join(result.output.split())
 
-    def prod_env(self, monkeypatch, calls):
-        """Everything `deploy prod` talks to outside this process, faked; returns the nginx texts written."""
+    @pytest.mark.parametrize("command", [["prod"], ["dev"], ["dev", "--enable"]])
+    def test_root_is_refused(self, env, monkeypatch, command):
+        _, calls = env
+        monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+        result = CliRunner().invoke(cli.app, ["deploy", *command])
+        assert result.exit_code == 1 and "without sudo" in result.output and calls == []
+
+    def test_old_system_services_must_go_first(self, env, monkeypatch):
+        """Both would use one port, and run every scheduled job twice."""
+        _, calls = env
+        old = deploy.Deployment("arc-shop", deploy.system_scope("", ""), (), True)
+        monkeypatch.setattr(deploy, "system_services", lambda root: [old])
+        result = CliRunner().invoke(cli.app, ["deploy", "prod"])
+        assert result.exit_code == 1 and "sudo /x/arc disable services" in result.output and calls == []
+        assert CliRunner().invoke(cli.app, ["deploy", "dev"]).exit_code == 0  # only writes files
+
+    def test_without_lingering_it_says_what_an_administrator_can_do(self, env, monkeypatch):
+        def refuse(user):
+            raise deploy.DeployError("loginctl enable-linger exited with code 1.")
+
+        monkeypatch.setattr(deploy, "enable_linger", refuse)
+        result = CliRunner().invoke(cli.app, ["deploy", "prod"])
+        assert result.exit_code == 0 and "sudo loginctl enable-linger" in " ".join(result.output.split())
+
+    def test_services_that_do_not_stay_up_are_a_failure(self, env, monkeypatch):
+        monkeypatch.setattr(cli, "_not_running", lambda root, base: ["arc-shop-gateway.service"])
+        result = CliRunner().invoke(cli.app, ["deploy", "prod"])
+        assert result.exit_code == 1 and "--no-sandbox" in result.output and "enabled and running" not in result.output
+
+    def test_site_is_nginx_and_its_settings_and_no_services(self, env, monkeypatch):
+        project, calls = env
+        written = self.site_env(monkeypatch, calls)
+        result = CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"])
+        assert result.exit_code == 0, result.output
+        assert len(written) == 1 and calls == []
+        settings = SettingsManager(project / ".arc")
+        assert settings.get("gateway_trusted_proxies") == "127.0.0.1" and not settings.get("restart_command")
+        assert "`arc restart`" in " ".join(result.output.split())
+
+    def site_env(self, monkeypatch, calls):
+        """Everything `deploy site` talks to outside this process, faked; returns the nginx texts written."""
         written: list[str] = []
         monkeypatch.setattr(deploy, "require_root", lambda: None)
-        monkeypatch.setattr(deploy, "project_owner", lambda root: ("shopuser", "shopgroup"))
         monkeypatch.setattr(deploy, "port_blocked_by_other", lambda p: False)
         monkeypatch.setattr(deploy, "resolve_domain", lambda d: "1.2.3.4")
         monkeypatch.setattr(deploy, "public_ip", lambda: "1.2.3.4")
@@ -253,10 +283,10 @@ class TestCommands:
         monkeypatch.setattr(deploy, "install_split", lambda **kw: calls.append(("install", kw)) or [])
         return written
 
-    def test_prod_writes_an_nginx_site_that_keeps_metrics_off_the_internet(self, env, monkeypatch):
+    def test_site_writes_an_nginx_site_that_keeps_metrics_off_the_internet(self, env, monkeypatch):
         project, calls = env
-        written = self.prod_env(monkeypatch, calls)
-        result = CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"])
+        written = self.site_env(monkeypatch, calls)
+        result = CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"])
         assert result.exit_code == 0, result.output
         (text,) = written
         assert "location ~ ^/metrics(/|$)" in text and "allow 127.0.0.1;" in text and "deny all;" in text
@@ -264,14 +294,14 @@ class TestCommands:
         assert f"zone=arc_login_arc_{_project_name(project)}:" in text and "location = /login" in text
         assert "rate=10r/s;" in text and "burst=50 nodelay;" in text  # the defaults, sized for an office
 
-    def test_prod_writes_the_login_limit_the_operator_configured(self, env, monkeypatch):
+    def test_site_writes_the_login_limit_the_operator_configured(self, env, monkeypatch):
         project, calls = env
         mgr = SettingsManager(project / ".arc")
         mgr.set("nginx_login_rate", "300r/m")
         mgr.set("nginx_login_burst", "120")
         mgr.set("nginx_login_allow", "203.0.113.0/24, 10.1.2.3")
-        written = self.prod_env(monkeypatch, calls)
-        assert CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"]).exit_code == 0
+        written = self.site_env(monkeypatch, calls)
+        assert CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"]).exit_code == 0
         (text,) = written
         assert "rate=300r/m;" in text and "burst=120 nodelay;" in text
         assert "203.0.113.0/24 1;" in text and "10.1.2.3/32 1;" in text
@@ -280,33 +310,33 @@ class TestCommands:
         "key, bad",
         [("nginx_login_rate", "fast"), ("nginx_login_burst", "-3"), ("nginx_login_allow", "the office")],
     )
-    def test_prod_with_a_bad_login_setting_stops_before_installing_anything(self, env, monkeypatch, key, bad):
+    def test_site_with_a_bad_login_setting_stops_before_installing_anything(self, env, monkeypatch, key, bad):
         project, calls = env
         SettingsManager(project / ".arc").set(key, bad)
-        written = self.prod_env(monkeypatch, calls)
-        result = CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"])
+        written = self.site_env(monkeypatch, calls)
+        result = CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"])
         assert result.exit_code == 1 and key in result.output
         assert written == [] and calls == []
 
-    def test_prod_lets_the_operator_name_a_scraper(self, env, monkeypatch):
+    def test_site_lets_the_operator_name_a_scraper(self, env, monkeypatch):
         project, calls = env
         SettingsManager(project / ".arc").set("deploy_metrics_allow", "203.0.113.7, 10.0.0.0/24")
-        written = self.prod_env(monkeypatch, calls)
-        assert CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"]).exit_code == 0
+        written = self.site_env(monkeypatch, calls)
+        assert CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"]).exit_code == 0
         assert "allow 203.0.113.7/32;" in written[0] and "allow 10.0.0.0/24;" in written[0]
 
-    def test_prod_with_a_bad_allow_list_stops_before_installing_anything(self, env, monkeypatch):
+    def test_site_with_a_bad_allow_list_stops_before_installing_anything(self, env, monkeypatch):
         project, calls = env
         SettingsManager(project / ".arc").set("deploy_metrics_allow", "1.2.3.4; allow all")
-        written = self.prod_env(monkeypatch, calls)
-        result = CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"])
+        written = self.site_env(monkeypatch, calls)
+        result = CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"])
         assert result.exit_code == 1 and "deploy_metrics_allow" in result.output
         assert written == [] and calls == []  # no nginx site, no units
 
-    def test_prod_refuses_to_run_without_root(self, env, monkeypatch):
+    def test_site_refuses_to_run_without_root(self, env, monkeypatch):
         _, calls = env
         def not_root():
             raise deploy.DeployError("must run as root")
         monkeypatch.setattr(deploy, "require_root", not_root)
-        result = CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"])
+        result = CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"])
         assert result.exit_code == 1 and calls == []

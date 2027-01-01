@@ -1,23 +1,22 @@
 """
 arc.deploy
 -----------------
-Two layers, two privilege levels:
+The services belong to the user who runs the project, and so does managing them. Root is for the one thing
+only root can do, the machine's public ports:
 
-  * `arc deploy dev`  — installs systemd (--user) units. No root needed.
-    `--enable` also runs `loginctl enable-linger` so they survive
-    logout/reboot without needing system-wide (root-owned) units instead —
-    "not tied to one login session" without giving up the no-sudo posture.
+  * `arc deploy dev` / `arc deploy prod` — systemd --user units (macOS: LaunchAgents), sized small or for this
+    machine. No root, and prod refuses it. When enabled, `loginctl enable-linger` keeps them running after logout
+    and starts them at boot.
 
-  * `arc deploy prod` — the same units, installed SYSTEM-wide under
-    /etc/systemd/system and run as the project's owner (never root), plus
-    nginx (+ certbot for SSL) in front of them on the standard public port
-    (80, or 443 with --ssl). Needs root: writes to /etc/systemd/system and
-    /etc/nginx/, calls apt/certbot. Every operation here is scoped to THIS
-    project's own units and site file by name — nginx is very often already
-    fronting OTHER, unrelated domains on the same box, and nothing here may
-    ever touch those.
+  * `sudo arc deploy site` — Linux only: nginx (+ certbot for SSL) in front, on port 80 or 443. Once, and again
+    when an nginx setting changes. Every operation here is scoped to THIS project's own site file by name —
+    nginx is very often already fronting OTHER, unrelated domains on the same box, and nothing here may ever
+    touch those.
 
-Both install ONE UNIT PER PROCESS, grouped under `<name>.target`: the log
+  * `arc disable services` — takes the services away again. Earlier versions installed production system-wide, in
+    /etc/systemd/system; those files are root's, so removing them is the one time this needs sudo.
+
+Both deployments install ONE UNIT PER PROCESS, grouped under `<name>.target`: the log
 writer, the gateway, one lineup worker process per queue (or more — see
 arc.sizing), and the scheduler. systemd restarts exactly the process that
 died, in its own cgroup, with a start limit so a crash loop ends in a visible
@@ -62,7 +61,7 @@ class DeployError(RuntimeError):
 
 
 # --------------------------------------------------------------------------- #
-# Where units go: per-user (dev) or system-wide (prod)
+# Where units go: per-user. System-wide is what earlier versions did for prod; it is read and removed, never written.
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class Scope:
@@ -75,6 +74,10 @@ class Scope:
     kind: str = "systemd"
 
     @property
+    def is_system(self) -> bool:
+        return self.name == "system"
+
+    @property
     def manager(self) -> str:
         return self.kind
 
@@ -85,7 +88,7 @@ def launchd_scope() -> Scope:
 
 
 def dev_scope() -> Scope:
-    """Where `arc deploy dev` installs on THIS machine: launchd on macOS, systemd --user elsewhere."""
+    """Where `arc deploy dev` and `arc deploy prod` install on THIS machine: launchd on macOS, systemd --user elsewhere."""
     return launchd_scope() if sys.platform == "darwin" else user_scope()
 
 
@@ -110,24 +113,36 @@ def system_scope(user: str, group: str) -> Scope:
     )
 
 
-def project_owner(project_root: Path) -> tuple[str, str]:
-    """(user, group) that own the project directory: who the system units run as."""
-    import grp
-    import pwd
+def machine_scope() -> Scope:
+    """Where services that belong to root are on THIS machine: what `arc deploy prod` once wrote on Linux, or on a
+    Mac LaunchDaemons someone made from our plists so that they start at power-on."""
+    if sys.platform == "darwin":
+        return Scope("system", Path("/Library/LaunchDaemons"), ("launchctl",), "", kind="launchd")
+    return system_scope("", "")
 
-    st = project_root.stat()
-    return pwd.getpwuid(st.st_uid).pw_name, grp.getgrgid(st.st_gid).gr_name
+
+def manager_env() -> dict[str, str]:
+    """The environment for `systemctl --user`. It finds the user's manager through XDG_RUNTIME_DIR, which is missing
+    after `su` or `sudo -u` although the manager runs (lingering)."""
+    env = dict(os.environ)
+    folder = Path(f"/run/user/{os.getuid()}")
+    if "XDG_RUNTIME_DIR" not in env and folder.is_dir():
+        env["XDG_RUNTIME_DIR"] = str(folder)
+    return env
 
 
 def _ctl(scope: Scope, *args: str) -> None:
-    result = subprocess.run([*scope.ctl, *args])
+    result = subprocess.run([*scope.ctl, *args], env=manager_env())
     if result.returncode != 0:
-        raise DeployError(f"{' '.join(scope.ctl)} {' '.join(args)} exited with code {result.returncode}.")
+        hint = ""
+        if not scope.is_system and "XDG_RUNTIME_DIR" not in manager_env():
+            hint = " Your user has no service manager running: log in as this user directly (ssh), not with `su`."
+        raise DeployError(f"{' '.join(scope.ctl)} {' '.join(args)} exited with code {result.returncode}.{hint}")
 
 
 def _ctl_try(scope: Scope, *args: str) -> bool:
     """Best effort: a unit that doesn't exist or isn't running is not an error here."""
-    return subprocess.run([*scope.ctl, *args], capture_output=True).returncode == 0
+    return subprocess.run([*scope.ctl, *args], capture_output=True, env=manager_env()).returncode == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -186,7 +201,7 @@ SANDBOX_COMMON: tuple[str, ...] = (
     "SystemCallErrorNumber=EPERM",
 )
 
-#: A user manager (`arc deploy dev`) cannot drop capabilities, so it cannot apply PrivateDevices,
+#: A user manager cannot drop capabilities, so it cannot apply PrivateDevices,
 #: ProtectKernelModules/Logs, ProtectClock, ProtectHostname or CapabilityBoundingSet (each one fails the
 #: unit with "Failed to drop capabilities"), and without a user namespace of its own it silently ignores
 #: PrivateTmp, ProtectSystem and ProtectHome (the unit keeps the host's mount namespace; measured on
@@ -194,7 +209,7 @@ SANDBOX_COMMON: tuple[str, ...] = (
 #: file ownership is unchanged.
 SANDBOX_USER_SCOPE: tuple[str, ...] = ("PrivateUsers=yes",)
 
-#: A system manager (`arc deploy prod`) can, and the unit runs as the project's owner, never root.
+#: A system manager can, and the unit runs as the project's owner, never root.
 SANDBOX_SYSTEM_SCOPE: tuple[str, ...] = (
     "PrivateDevices=yes",
     "ProtectKernelModules=yes",
@@ -571,6 +586,29 @@ def _install_launchd(*, base: str, spec: SplitSpec, scope: Scope, enable: bool) 
     return written
 
 
+def system_services(project_root: Path) -> list[Deployment]:
+    """This project's services that belong to root (see machine_scope)."""
+    return read_deployments(project_root, [machine_scope()])
+
+
+def remove_services(deployment: Deployment) -> list[str]:
+    """Stop the services of `deployment` and delete their files. Those of the system need root. Returns their names."""
+    scope = deployment.scope
+    names = [unit.name for unit in deployment.units]
+    if scope.kind == "launchd":
+        for name in names:
+            deploy_launchd.stop(deploy_launchd.label_of(name), system=scope.is_system)
+    else:
+        _ctl_try(scope, "disable", "--now", deployment.target)
+        _ctl_try(scope, "stop", *names)
+        names.append(deployment.target)
+    for name in names:
+        (scope.unit_dir / name).unlink(missing_ok=True)
+    if scope.kind != "launchd":
+        _ctl(scope, "daemon-reload")
+    return names
+
+
 def restart_command(scope: Scope, *, base: str, arc_bin: str) -> str:
     """The `restart_command` setting for a deployment on this scope: the manager's own command on Linux;
     on macOS launchd cannot restart a group of jobs in one command (kickstart takes one), so it is
@@ -601,8 +639,8 @@ def enable_linger(user: str) -> None:
     units across logout and reboot without a system-wide (root-owned)
     unit instead. Best-effort from the caller's side (cli.py only warns,
     never aborts, if this fails) — some systems require polkit/admin
-    approval for a user to enable their own lingering, which `arc deploy
-    dev` shouldn't be blocked on."""
+    approval for a user to enable their own lingering, which a deployment
+    shouldn't be blocked on."""
     result = subprocess.run(["loginctl", "enable-linger", user])
     if result.returncode != 0:
         raise DeployError(f"loginctl enable-linger {user} exited with code {result.returncode}.")
@@ -611,7 +649,7 @@ def enable_linger(user: str) -> None:
 
 
 # ------------------------------------------------------------------------ #
-# arc deploy prod / arc disable prod
+# arc deploy site / arc disable site
 # ------------------------------------------------------------------------ #
 NGINX_MAIN_CONF = Path("/etc/nginx/nginx.conf")
 NGINX_SITES_AVAILABLE = Path("/etc/nginx/sites-available")
@@ -649,10 +687,10 @@ _PROXY_HEADERS = """        proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
 """
 
-NGINX_SITE_TEMPLATE = """# Managed by `arc deploy prod` for {project_name} — regenerated on every
+NGINX_SITE_TEMPLATE = """# Managed by `arc deploy site` for {project_name} — regenerated on every
 # re-run, so hand edits below will be lost. certbot --nginx may add its
 # own server block(s) (443/redirect) alongside this one; those are left
-# alone by a re-run and only removed entirely by `arc disable prod`.
+# alone by a re-run and only removed entirely by `arc disable site`.
 {login_zone}{upgrade_map}
 server {{
     listen {public_port};
@@ -1119,8 +1157,8 @@ def generate_nginx_conf(
 def require_root() -> None:
     if os.geteuid() != 0:
         raise DeployError(
-            "This needs root — /etc/nginx and certbot aren't writable otherwise. "
-            "Re-run with sudo: `sudo arc deploy prod ...`."
+            "This needs root: nginx and the certificate belong to the whole machine. "
+            "Re-run with sudo, or ask the server's administrator to."
         )
 
 
@@ -1279,7 +1317,7 @@ def disable_nginx_site(*, site: str) -> bool:
     inactive one (e.g. from before a prior run corrected which layout is
     real) should still get cleaned up. Deliberately leaves any SSL
     certificate on disk (under /etc/letsencrypt/) rather than revoking it
-    — a future `arc deploy prod --ssl` re-run reuses it instead of
+    — a future `arc deploy site --ssl` re-run reuses it instead of
     requesting a new one, avoiding Let's Encrypt's issuance rate limits on
     a disable/re-enable cycle. Returns whether anything was actually there
     to remove."""

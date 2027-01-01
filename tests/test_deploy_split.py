@@ -400,6 +400,18 @@ class TestInstall:
         assert set(deploy.split_unit_names(BASE, SPEC, systemd.scope)) <= systemd.files()
 
 
+class TestRemove:
+    def test_stopped_disabled_and_deleted_and_nothing_else_is_touched(self, systemd):
+        install(systemd, enable=True)
+        systemd.put("arc-other-gateway.service", deploy.MARKER.format(base="arc-other") + "\n[Unit]\n")
+        (found,) = deploy.read_deployments(SPEC.project_root, scopes=[systemd.scope])
+        systemd.calls.clear()
+        deploy.remove_services(found)
+        assert systemd.files() == {"arc-other-gateway.service"}
+        assert systemd.calls[0] == ("disable", "--now", f"{BASE}.target") and systemd.calls[-1] == ("daemon-reload",)
+        assert systemd.calls[1][0] == "stop" and f"{BASE}-gateway.service" in systemd.calls[1]
+
+
 class TestDeployedWorkerQueues:
     """What `arc doctor --deep` compares the plugins' queues against: a plugin that adds a
     queue after the units were written leaves it with no worker, and jobs for it just wait."""

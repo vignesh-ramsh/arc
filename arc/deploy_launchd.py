@@ -1,7 +1,7 @@
 """
 arc.deploy_launchd
 ------------------
-The macOS half of `arc deploy dev`: the same one-process-per-job layout that arc.deploy writes as
+The macOS half of `arc deploy dev` and `arc deploy prod`: the same one-process-per-job layout that arc.deploy writes as
 systemd units, written as launchd LaunchAgents instead.
 
   * one `~/Library/LaunchAgents/<label>.plist` per process (log writer, gateway, each worker,
@@ -138,9 +138,9 @@ def disabled_overrides() -> dict[str, bool]:
     return {m.group(1): m.group(2) == "disabled" for m in re.finditer(r'"([^"]+)"\s*=>\s*(enabled|disabled)', result.stdout)}
 
 
-def stop(label: str) -> None:
-    """Unload a service (best effort: not loaded is not an error)."""
-    _run("bootout", f"{domain()}/{label}")
+def stop(label: str, *, system: bool = False) -> None:
+    """Unload a service (best effort: not loaded is not an error). `system`: a LaunchDaemon, which needs root."""
+    _run("bootout", f"{'system' if system else domain()}/{label}")
 
 
 def start(label: str, plist: Path) -> None:

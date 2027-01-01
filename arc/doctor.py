@@ -50,7 +50,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from . import _services_file, permissions, resolver, settings as arc_settings
+from . import _services_file, nightly, permissions, resolver, settings as arc_settings
 from .kernel import ArcAdvisory
 from .registry import RegistryError, load_lock
 from .runtime import BootError, find_project_root
@@ -119,11 +119,13 @@ def doctor(
 
     exposed, repaired, unrepaired = _check_permissions(root, fix)
     services_problem = _services_file.check(root)
+    backup_problem = nightly.problem(root)
     own_calls = [found for spec in plan.load_order for found in own_http_calls(root / "plugins" / spec.name)]
 
     if as_json:
         output = plan.to_dict()
         output["services_file"] = {"problem": services_problem}
+        output["nightly_backup"] = {"problem": backup_problem}
         output["own_http_calls"] = [{"file": f"plugins/{file}", "line": line, "package": name} for file, line, name in own_calls]
         output["permissions"] = {
             "exposed": [f.to_dict() for f in exposed],
@@ -170,6 +172,8 @@ def doctor(
     _print_permissions(root, exposed, repaired, unrepaired, fix)
     if services_problem:
         console.print(f"[red]error:[/red] {escape(services_problem)}")
+    if backup_problem:
+        console.print(f"[yellow]warning:[/yellow] {escape(backup_problem)}")
     for file, line, name in own_calls:
         console.print(
             f"[yellow]warning:[/yellow] plugins/{file}:{line} uses {name}, which skips the checks of arc.http: with an "

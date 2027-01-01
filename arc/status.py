@@ -350,7 +350,7 @@ def read_unit_states(scope: deploy.Scope, names: list[str]) -> dict[str, UnitSta
                 *scope.ctl, "show", "-p", "Id", "-p", "ActiveState", "-p", "SubState",
                 "-p", "NRestarts", "-p", "MainPID", "-p", "Result", *names,
             ],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=10, env=deploy.manager_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

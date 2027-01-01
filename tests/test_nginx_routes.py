@@ -1,6 +1,6 @@
 """nginx limits and timeouts per route (arc/deploy.py `make_route_plan`, `generate_nginx_conf`).
 
-The site `arc deploy prod` writes used to give every path the same treatment: a 100 MB body
+The site `arc deploy site` writes used to give every path the same treatment: a 100 MB body
 ceiling (the gateway's own is 10 MB, so nginx buffered ten times what any route but an upload could
 use) and a one-hour read timeout (needed by WebSockets, which are meant to sit open, and by nothing
 else, so a hung request held a connection for an hour). Now the gateway reports what each route
@@ -335,7 +335,7 @@ class TestReadingTheGatewaysRoutes:
 
     def test_sudos_variables_are_not_passed_on(self, tmp_path, monkeypatch):
         monkeypatch.setenv("SUDO_USER", "someone")
-        monkeypatch.setenv("SUDO_COMMAND", "arc deploy prod")
+        monkeypatch.setenv("SUDO_COMMAND", "arc deploy site")
         monkeypatch.setenv("KEEP_ME", "yes")
         seen = {}
 
@@ -400,16 +400,16 @@ class TestReadingTheGatewaysRoutes:
 
 
 # --------------------------------------------------------------------------- #
-# `arc deploy prod` uses all of it, before installing anything
+# `arc deploy site` uses all of it, before installing anything
 # --------------------------------------------------------------------------- #
-class TestDeployProdUsesIt:
+class TestDeploySiteUsesIt:
     @pytest.fixture
     def prod(self, project: Path, monkeypatch):
-        """Runs `arc deploy prod` as far as writing the nginx site, which then fails on purpose so
+        """Runs `arc deploy site` as far as writing the nginx site, which then fails on purpose so
         nothing else (certbot, systemd) is reached. Records what was and was not done."""
         from arc.settings import SettingsManager
 
-        monkeypatch.setattr(cli.sys, "platform", "linux")  # `deploy prod` refuses on macOS
+        monkeypatch.setattr(cli.sys, "platform", "linux")  # `deploy site` refuses on macOS
         monkeypatch.chdir(project)
         (project / ".arc" / "plugins.lock").write_text('[plugins.gateway]\ncapability = "gateway"\nversion = "0.1.0"\n')
         events: dict = {"installed": [], "nginx_site": None, "read": []}
@@ -438,7 +438,7 @@ class TestDeployProdUsesIt:
             mgr = SettingsManager(project / ".arc")
             for key, value in settings.items():
                 mgr.set(key, value)
-            return CliRunner().invoke(cli.app, ["deploy", "prod", "--domain", "shop.example", "--no-ssl", "--yes"])
+            return CliRunner().invoke(cli.app, ["deploy", "site", "--domain", "shop.example", "--no-ssl", "--yes"])
 
         events["run"] = run
         events["project"] = project
